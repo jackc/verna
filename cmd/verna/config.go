@@ -50,6 +50,11 @@ func newConfigListCmd() *cobra.Command {
 			printSetting("exec-args", strings.Join(app.ExecArgs, ", "))
 			printSetting("memory-max", app.MemoryMax)
 			printSetting("cpu-quota", app.CPUQuota)
+			systemdDropIn := ""
+			if app.SystemdDropIn != "" {
+				systemdDropIn = "(set — use `config get systemd-dropin` to view)"
+			}
+			printSetting("systemd-dropin", systemdDropIn)
 			printSetting("caddy-server", app.CaddyServer)
 			return nil
 		},
@@ -102,10 +107,12 @@ func newConfigGetCmd() *cobra.Command {
 				fmt.Println(app.MemoryMax)
 			case "cpu-quota":
 				fmt.Println(app.CPUQuota)
+			case "systemd-dropin":
+				fmt.Print(app.SystemdDropIn)
 			case "caddy-server":
 				fmt.Println(app.CaddyServer)
 			default:
-				return fmt.Errorf("unknown config key %q (valid keys: domains, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, caddy-server)", key)
+				return fmt.Errorf("unknown config key %q (valid keys: domains, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, systemd-dropin, caddy-server)", key)
 			}
 
 			return nil

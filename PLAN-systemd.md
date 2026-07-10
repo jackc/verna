@@ -249,7 +249,7 @@ effect via `systemctl show`, config get round-trip, clear limits, observe
 `infinity`, app stays healthy). Integration suite run against a real server —
 all passing.
 
-## Phase 4: User drop-in support
+## Phase 4: User drop-in support ✅ (completed 2026-07-10)
 
 Let users extend/override the unit via a systemd drop-in rather than replacing
 the template. Verna's base unit stays authoritative for the deployment
@@ -259,17 +259,51 @@ contract (`ExecStart` through the slot symlink, `EnvironmentFile` for `PORT`,
 an empty assignment, etc. Verna's future hardening improvements still reach
 every app.
 
-- [ ] `app config set --systemd-dropin-path <local-file>` reads the file
+- [x] `app config set --systemd-dropin-path <local-file>` reads the file
       locally (same pattern as the Caddy handle template), writes it to
       `/etc/systemd/system/<app>@.service.d/50-verna-user.conf`,
       `daemon-reload`, `systemd-analyze verify`, restart active slot +
-      health check
-- [ ] Store the drop-in content in `verna.json` (per-app) so `status` can
-      detect drift between state and disk, and so it survives inspection
-- [ ] `app config set --systemd-dropin-path ""` removes the drop-in directory
-- [ ] `app delete` removes `/etc/systemd/system/<app>@.service.d/`
-- [ ] Document the mechanism and a worked example (e.g. enabling
-      `MemoryDenyWriteExecute=yes` for a pure-Go app)
+      health check (`systemd.InstallUserDropIn`; verification runs *before*
+      the drop-in reaches `/etc/systemd/system` — the drop-in copy is written
+      as `<app>@.service.d/50-verna-user.conf` under `VerifyUnit`'s temp dir,
+      which systemd-analyze prepends to the unit load path, so it applies to
+      the verify instance and shadows any already-installed drop-in of the
+      same name)
+- [x] Store the drop-in content in `verna.json` (per-app,
+      `systemd_dropin`) so `status` can detect drift between state and disk,
+      and so it survives inspection (`status` prints "Drop-in: out of sync
+      with verna.json" on mismatch; `config get systemd-dropin` prints the
+      stored content)
+- [x] `app config set --systemd-dropin-path ""` removes the drop-in directory
+- [x] `app delete` removes `/etc/systemd/system/<app>@.service.d/`
+- [x] Document the mechanism and a worked example (e.g. enabling
+      `MemoryDenyWriteExecute=yes` for a pure-Go app) (README "Systemd
+      drop-in" section)
+
+Implementation notes discovered along the way:
+
+- `systemd-analyze verify` (through at least systemd 255) exits **zero** for
+  drop-in parse errors, unknown keys, and invalid directive values — only
+  main-unit load failures are fatal. `VerifyUnit` therefore also fails on any
+  diagnostic line referencing the temp dir under verification (diagnostics
+  always carry a `path:line:` prefix; other units' diagnostics don't match
+  the temp path and pass through). This retroactively strengthens the Phase
+  2/3 gates too: e.g. `--memory-max banana` previously passed verification.
+- The `-` ignore-failure prefix added to `Exec*` lines in the verify copy is
+  now prefix-aware (`prefixExecIgnoreFailure`): user drop-ins may already
+  carry `-`/`@`/`+`/`!` prefixes (doubling `-` is a parse error) or use an
+  empty `ExecStartPre=` as a list reset, which must not get a prefix.
+- Base-unit verification (`InstallTemplateUnit`, used by init/config
+  set/deploy) now passes the stored drop-in along, so the combination systemd
+  will actually load is what gets verified.
+
+New/updated tests: `TestUserDropInPath` and `TestPrefixExecIgnoreFailure` in
+`internal/systemd`; integration subtest `SystemdDropIn` (verify gate rejects
+an invalid drop-in before it reaches disk; valid drop-in round-trip with
+`TasksMax` override observed via `systemctl show`; status drift detection;
+unset removes the directory and restores the base value; `app delete` cleans
+up the drop-in dir). Integration suite run against a real server — all
+passing.
 
 ## Phase 5: `slots/active` symlink
 

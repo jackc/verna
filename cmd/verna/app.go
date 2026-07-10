@@ -197,7 +197,8 @@ func newAppInitCmd() *cobra.Command {
 				return fmt.Errorf("setting shared directory ownership: %w", err)
 			}
 
-			// Generate and install systemd template unit.
+			// Generate and install systemd template unit. A new app has no user
+			// drop-in yet.
 			fmt.Println("Installing systemd unit...")
 			unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
 				AppName:   appName,
@@ -208,7 +209,7 @@ func newAppInitCmd() *cobra.Command {
 				ExecArgs:  execArgs,
 				MemoryMax: memoryMax,
 				CPUQuota:  cpuQuota,
-			})
+			}, "")
 			if err != nil {
 				return err
 			}
@@ -313,7 +314,7 @@ func newAppDeleteCmd() *cobra.Command {
 			if !yes {
 				fmt.Printf("This will permanently delete app %q:\n", appName)
 				fmt.Printf("  - Stop systemd services (%s@blue, %s@green)\n", appName, appName)
-				fmt.Printf("  - Remove systemd unit file\n")
+				fmt.Printf("  - Remove systemd unit file and drop-in directory\n")
 				fmt.Printf("  - Remove Caddy route\n")
 				fmt.Printf("  - Delete app directory (%s/apps/%s/)\n", defaultRootDir, appName)
 				fmt.Printf("  - Remove app from verna.json\n")
@@ -331,11 +332,14 @@ func newAppDeleteCmd() *cobra.Command {
 			fmt.Println("Stopping services...")
 			client.Run(fmt.Sprintf("systemctl stop %s@blue.service %s@green.service", appName, appName))
 
-			// Remove systemd unit file.
+			// Remove systemd unit file and drop-in directory.
 			fmt.Println("Removing systemd unit...")
 			unitPath := fmt.Sprintf("/etc/systemd/system/%s@.service", appName)
 			if _, err := client.Run(fmt.Sprintf("rm -f %s", unitPath)); err != nil {
 				return fmt.Errorf("removing systemd unit: %w", err)
+			}
+			if _, err := client.Run(fmt.Sprintf("rm -rf %q", systemd.UserDropInDir(appName))); err != nil {
+				return fmt.Errorf("removing systemd drop-in directory: %w", err)
 			}
 			if _, err := client.Run("systemctl daemon-reload"); err != nil {
 				return fmt.Errorf("reloading systemd: %w", err)

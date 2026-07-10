@@ -45,6 +45,8 @@ The deploy targets the inactive slot: upload tarball, unpack to release dir, upd
 ### Systemd unit as derived state
 The per-app template unit (`<app>@.service`) is generated from the current verna template + app config. `verna.json` stores a `unit_content_hash` per app; every deploy re-renders the unit and, on hash mismatch (template changed in a newer verna, or the app predates stamping), rewrites it (verify + daemon-reload) right before restarting the target slot — so template upgrades are health-check-gated like release upgrades. `systemd.InstallTemplateUnit` is the shared generate/verify/install/reload path used by `app init`, `app config set`, and deploy; `verna status` flags apps whose unit is out of date.
 
+Users extend/override the unit via a drop-in (`app config set --systemd-dropin-path <local-file>`), written to `/etc/systemd/system/<app>@.service.d/50-verna-user.conf` and stored per-app in `verna.json` (`systemd_dropin`); `verna status` flags drift between state and disk, and `--systemd-dropin-path ""` removes it. Verification always covers base unit + drop-in together, in a temp dir before anything reaches `/etc/systemd/system`. Note: `systemd-analyze verify` exits zero for drop-in parse errors and bad directive values, so `systemd.VerifyUnit` additionally fails on any diagnostic referencing the files under verification.
+
 ### CLI
 Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app config {list,set}`, `app env {list,get,set,unset}`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 

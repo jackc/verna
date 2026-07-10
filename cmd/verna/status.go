@@ -57,6 +57,14 @@ func newStatusCmd() *cobra.Command {
 				fmt.Println("Unit:       out of date — will update on next deploy")
 			}
 
+			// The drop-in is written by `app config set --systemd-dropin-path`
+			// and recorded in verna.json; flag drift between state and disk
+			// (manual edits, or a file lost with the server).
+			diskDropIn, err := systemd.ReadUserDropIn(client, appName)
+			if err == nil && diskDropIn != app.SystemdDropIn {
+				fmt.Println("Drop-in:    out of sync with verna.json — reapply with `verna app config set --systemd-dropin-path`")
+			}
+
 			if app.ActiveSlot == "" {
 				fmt.Println("\nNo deployment yet.")
 				return nil

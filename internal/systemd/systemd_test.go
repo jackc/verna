@@ -318,6 +318,62 @@ func TestTemplateUnitHash(t *testing.T) {
 	}
 }
 
+func TestUserDropInPath(t *testing.T) {
+	if got := UserDropInDir("myapp"); got != "/etc/systemd/system/myapp@.service.d" {
+		t.Errorf("UserDropInDir = %q", got)
+	}
+	if got := UserDropInPath("myapp"); got != "/etc/systemd/system/myapp@.service.d/50-verna-user.conf" {
+		t.Errorf("UserDropInPath = %q", got)
+	}
+}
+
+func TestPrefixExecIgnoreFailure(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		expected string
+	}{
+		{
+			name:     "plain exec line gets prefix",
+			in:       "[Service]\nExecStart=/bin/app --flag\n",
+			expected: "[Service]\nExecStart=-/bin/app --flag\n",
+		},
+		{
+			name:     "existing dash is not doubled",
+			in:       "[Service]\nExecStartPre=-/bin/setup\n",
+			expected: "[Service]\nExecStartPre=-/bin/setup\n",
+		},
+		{
+			name:     "dash after other prefixes is detected",
+			in:       "[Service]\nExecStart=@-/bin/app\n",
+			expected: "[Service]\nExecStart=@-/bin/app\n",
+		},
+		{
+			name:     "other prefixes get dash in front",
+			in:       "[Service]\nExecStartPost=+/bin/root-task\n",
+			expected: "[Service]\nExecStartPost=-+/bin/root-task\n",
+		},
+		{
+			name:     "empty value (list reset) is untouched",
+			in:       "[Service]\nExecStartPre=\nExecStartPre=/bin/setup\n",
+			expected: "[Service]\nExecStartPre=\nExecStartPre=-/bin/setup\n",
+		},
+		{
+			name:     "non-exec directives are untouched",
+			in:       "[Service]\nEnvironment=X=/bin/app\nWatchdogSec=30\n",
+			expected: "[Service]\nEnvironment=X=/bin/app\nWatchdogSec=30\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := prefixExecIgnoreFailure(tt.in); got != tt.expected {
+				t.Errorf("prefixExecIgnoreFailure(%q) = %q, want %q", tt.in, got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestValidateExecPath(t *testing.T) {
 	valid := []string{"bin/myapp", "server", "a/b/c", "bin/my app", "bin/app..v2"}
 	for _, p := range valid {

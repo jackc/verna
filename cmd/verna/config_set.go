@@ -22,12 +22,13 @@ func newConfigSetCmd() *cobra.Command {
 		execArgs           []string
 		memoryMax          string
 		cpuQuota           string
+		systemdDropInPath  string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, or --cpu-quota regenerate the systemd unit and restart the active slot.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -40,8 +41,9 @@ func newConfigSetCmd() *cobra.Command {
 			if !flags.Changed("domain") && !flags.Changed("exec-path") &&
 				!flags.Changed("health-check-path") &&
 				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
-				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") {
-				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, or --cpu-quota)")
+				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") &&
+				!flags.Changed("systemd-dropin-path") {
+				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path)")
 			}
 
 			if flags.Changed("exec-path") {
@@ -59,6 +61,17 @@ func newConfigSetCmd() *cobra.Command {
 				if err := systemd.ValidateResourceValue(cpuQuota); err != nil {
 					return fmt.Errorf("invalid --cpu-quota: %w", err)
 				}
+			}
+
+			// Read the drop-in file locally before connecting (same pattern as
+			// the Caddy handle template). An empty path removes the drop-in.
+			var systemdDropIn string
+			if flags.Changed("systemd-dropin-path") && systemdDropInPath != "" {
+				content, err := os.ReadFile(systemdDropInPath)
+				if err != nil {
+					return fmt.Errorf("reading --systemd-dropin-path: %w", err)
+				}
+				systemdDropIn = string(content)
 			}
 
 			client, err := connectToServer()
@@ -80,6 +93,7 @@ func newConfigSetCmd() *cobra.Command {
 			// Apply changes.
 			needCaddyUpdate := false
 			needSystemdUpdate := false
+			needDropInUpdate := false
 
 			if flags.Changed("domain") {
 				if len(domains) == 0 {
@@ -129,6 +143,16 @@ func newConfigSetCmd() *cobra.Command {
 				fmt.Printf("  CPU quota: %s\n", displayValue(cpuQuota))
 			}
 
+			if flags.Changed("systemd-dropin-path") {
+				app.SystemdDropIn = systemdDropIn
+				needDropInUpdate = true
+				if systemdDropIn == "" {
+					fmt.Println("  Systemd drop-in: (removed)")
+				} else {
+					fmt.Printf("  Systemd drop-in: %s\n", systemdDropInPath)
+				}
+			}
+
 			// Update Caddy route if domains changed.
 			if needCaddyUpdate {
 				fmt.Println("Updating Caddy route...")
@@ -153,12 +177,12 @@ func newConfigSetCmd() *cobra.Command {
 				}
 			}
 
-			// Regenerate systemd unit if exec path, exec args, or resource
-			// limits changed.
+			// Regenerate systemd configuration if exec path, exec args,
+			// resource limits, or the user drop-in changed. A failed
+			// verification aborts before anything is installed or saved.
 			var healthCheckErr error
-			if needSystemdUpdate {
-				fmt.Println("Regenerating systemd unit...")
-				unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
+			if needSystemdUpdate || needDropInUpdate {
+				unitCfg := systemd.UnitConfig{
 					AppName:   appName,
 					User:      app.User,
 					Group:     app.Group,
@@ -167,11 +191,30 @@ func newConfigSetCmd() *cobra.Command {
 					ExecArgs:  app.ExecArgs,
 					MemoryMax: app.MemoryMax,
 					CPUQuota:  app.CPUQuota,
-				})
-				if err != nil {
-					return err
 				}
-				app.UnitContentHash = unitHash
+
+				if needSystemdUpdate {
+					fmt.Println("Regenerating systemd unit...")
+					unitHash, err := systemd.InstallTemplateUnit(client, unitCfg, app.SystemdDropIn)
+					if err != nil {
+						return err
+					}
+					app.UnitContentHash = unitHash
+				}
+
+				if needDropInUpdate {
+					if app.SystemdDropIn == "" {
+						fmt.Println("Removing systemd drop-in...")
+						if err := systemd.RemoveUserDropIn(client, appName); err != nil {
+							return err
+						}
+					} else {
+						fmt.Println("Installing systemd drop-in...")
+						if err := systemd.InstallUserDropIn(client, unitCfg, app.SystemdDropIn); err != nil {
+							return err
+						}
+					}
+				}
 
 				// Restart active slot if deployed. This is the one restart with no
 				// blue/green protection, so health-check it and report loudly.
@@ -214,6 +257,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&execArgs, "exec-arg", nil, "argument to append to the executable in ExecStart (repeatable, replaces all existing args)")
 	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%); empty string removes the limit")
 	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%); empty string removes the limit")
+	cmd.Flags().StringVar(&systemdDropInPath, "systemd-dropin-path", "", "local path to a systemd drop-in file extending the app's unit; empty string removes the drop-in")
 
 	return cmd
 }

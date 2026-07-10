@@ -140,9 +140,27 @@ verna --ssh-host myserver app --app myapp config get exec-path
 verna --ssh-host myserver app --app myapp config set --domain newdomain.example.com --health-check-timeout 30
 ```
 
-Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path`, `--exec-arg`, `--memory-max`, or `--cpu-quota` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
+Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path`, `--exec-arg`, `--memory-max`, `--cpu-quota`, or `--systemd-dropin-path` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
 
 Resource limits (`--memory-max` → `MemoryMax=`, `--cpu-quota` → `CPUQuota=`) are passed through to systemd verbatim and emitted into the unit only when set; setting one to an empty string removes the limit.
+
+#### Systemd drop-in
+
+Verna generates each app's systemd unit from its own template, and that template stays authoritative — it encodes the deployment contract (`ExecStart` through the slot symlink, `EnvironmentFile` for `PORT`, `User=`, the sandbox), and future verna releases upgrade it on deploy. To extend or override the unit without giving that up, install a [systemd drop-in](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html):
+
+```sh
+# dropin.conf — e.g. tighten the sandbox for a pure-Go app (no JIT):
+cat > dropin.conf <<'EOF'
+[Service]
+MemoryDenyWriteExecute=yes
+EOF
+
+verna --ssh-host myserver app --app myapp config set --systemd-dropin-path dropin.conf
+```
+
+The file is read locally, verified together with the base unit via `systemd-analyze verify` (an invalid drop-in is rejected before it reaches the server's `/etc/systemd/system`), written to `/etc/systemd/system/<app>@.service.d/50-verna-user.conf` where it applies to both slots, and stored in `verna.json`. `verna app status` warns if the file on disk drifts from `verna.json` (e.g. manual edits); reapply with `config set --systemd-dropin-path` to resolve. Setting the path to an empty string (`--systemd-dropin-path ""`) removes the drop-in directory, and `app delete` cleans it up as well.
+
+Anything the base unit sets can be overridden — add `WatchdogSec=`, extra `ReadWritePaths=`, relax `RestrictAddressFamilies=`, or clear a list setting with an empty assignment (e.g. `SystemCallFilter=` on a line by itself). Note that a drop-in applies to both slots as soon as the active slot restarts, so unlike a deploy it is not blue/green-gated — the post-restart health check is the safety net.
 
 ### Manage environment variables
 
@@ -228,7 +246,7 @@ verna --ssh-host myserver app --app myapp logs -- --grep "panic" --priority err
 verna --ssh-host myserver app --app myapp delete
 ```
 
-Stops services, removes the systemd unit, Caddy route, app directory, and state entry. Prompts for confirmation (use `--yes` to skip).
+Stops services, removes the systemd unit (including any drop-in), Caddy route, app directory, and state entry. Prompts for confirmation (use `--yes` to skip).
 
 ## Server layout
 

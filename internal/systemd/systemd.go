@@ -196,16 +196,18 @@ func TemplateUnitHash(cfg UnitConfig) (string, error) {
 
 // InstallTemplateUnit renders the template unit for cfg, verifies it with
 // systemd-analyze before it reaches /etc/systemd/system, installs it, and
-// reloads systemd. It returns the installed unit's content hash for stamping
-// into verna.json.
-func InstallTemplateUnit(client *ssh.Client, cfg UnitConfig) (string, error) {
+// reloads systemd. dropInContent is the app's user drop-in ("" if none); it is
+// not written here (see InstallUserDropIn) but is included in verification so
+// the combination that systemd will actually load is what gets checked. It
+// returns the installed unit's content hash for stamping into verna.json.
+func InstallTemplateUnit(client *ssh.Client, cfg UnitConfig, dropInContent string) (string, error) {
 	unitContent, err := GenerateTemplateUnit(cfg)
 	if err != nil {
 		return "", fmt.Errorf("generating systemd unit: %w", err)
 	}
 
 	unitFileName := fmt.Sprintf("%s@.service", cfg.AppName)
-	if err := VerifyUnit(client, unitFileName, unitContent); err != nil {
+	if err := VerifyUnit(client, unitFileName, unitContent, dropInContent); err != nil {
 		return "", err
 	}
 
@@ -220,25 +222,131 @@ func InstallTemplateUnit(client *ssh.Client, cfg UnitConfig) (string, error) {
 	return UnitContentHash(unitContent), nil
 }
 
-var execDirectivePattern = regexp.MustCompile(`(?m)^(Exec[A-Za-z]+=)`)
+// UserDropInFileName is the file verna manages inside the drop-in directory.
+// The "50-" prefix leaves room for users to layer manually-managed drop-ins
+// before or after it.
+const UserDropInFileName = "50-verna-user.conf"
+
+// UserDropInDir returns the drop-in directory for an app's template unit.
+// Drop-ins here apply to both slot instances (<app>@blue / <app>@green).
+func UserDropInDir(appName string) string {
+	return fmt.Sprintf("/etc/systemd/system/%s@.service.d", appName)
+}
+
+// UserDropInPath returns the path of the verna-managed user drop-in file.
+func UserDropInPath(appName string) string {
+	return UserDropInDir(appName) + "/" + UserDropInFileName
+}
+
+// InstallUserDropIn writes the user drop-in for cfg's app. The base unit
+// (rendered from cfg) combined with the drop-in is verified with
+// systemd-analyze before the drop-in reaches /etc/systemd/system, so an
+// invalid drop-in never lands on disk. Ends with a daemon-reload; restarting
+// the app's slots is the caller's responsibility.
+func InstallUserDropIn(client *ssh.Client, cfg UnitConfig, dropInContent string) error {
+	unitContent, err := GenerateTemplateUnit(cfg)
+	if err != nil {
+		return fmt.Errorf("generating systemd unit: %w", err)
+	}
+
+	unitFileName := fmt.Sprintf("%s@.service", cfg.AppName)
+	if err := VerifyUnit(client, unitFileName, unitContent, dropInContent); err != nil {
+		return err
+	}
+
+	if _, err := client.Run(fmt.Sprintf("mkdir -p %q", UserDropInDir(cfg.AppName))); err != nil {
+		return fmt.Errorf("creating drop-in directory: %w", err)
+	}
+	if err := client.Upload(strings.NewReader(dropInContent), UserDropInPath(cfg.AppName)); err != nil {
+		return fmt.Errorf("writing drop-in: %w", err)
+	}
+
+	if _, err := client.Run("systemctl daemon-reload"); err != nil {
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	return nil
+}
+
+// RemoveUserDropIn removes the app's drop-in directory and reloads systemd.
+func RemoveUserDropIn(client *ssh.Client, appName string) error {
+	if _, err := client.Run(fmt.Sprintf("rm -rf %q", UserDropInDir(appName))); err != nil {
+		return fmt.Errorf("removing drop-in directory: %w", err)
+	}
+	if _, err := client.Run("systemctl daemon-reload"); err != nil {
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	return nil
+}
+
+// ReadUserDropIn returns the drop-in content currently on disk, or "" if the
+// file does not exist. Used by `verna status` to detect drift between
+// verna.json and the server.
+func ReadUserDropIn(client *ssh.Client, appName string) (string, error) {
+	path := UserDropInPath(appName)
+	if _, err := client.Run(fmt.Sprintf("test -e %q", path)); err != nil {
+		return "", nil
+	}
+	content, err := client.Run(fmt.Sprintf("cat %q", path))
+	if err != nil {
+		return "", fmt.Errorf("reading drop-in: %w", err)
+	}
+	return content, nil
+}
+
+var execDirectivePattern = regexp.MustCompile(`(?m)^(Exec[A-Za-z]+=)(.*)$`)
+
+// prefixExecIgnoreFailure adds the "-" ignore-failure prefix to every Exec*
+// directive in a unit or drop-in so `systemd-analyze verify` skips the
+// executable-existence check (the executable only exists once a release is
+// deployed). Verna-generated units never emit prefixes, but user drop-ins
+// may: an existing "-" is kept as-is (doubling it would be a parse error),
+// other prefixes (@:+!) get "-" added in front (prefix order is free per
+// systemd.service(5)), and an empty value — a list reset, valid in drop-ins —
+// is left untouched.
+func prefixExecIgnoreFailure(content string) string {
+	return execDirectivePattern.ReplaceAllStringFunc(content, func(line string) string {
+		m := execDirectivePattern.FindStringSubmatch(line)
+		key, value := m[1], m[2]
+		if value == "" {
+			return line
+		}
+		for _, r := range value {
+			if r == '-' {
+				return line
+			}
+			if !strings.ContainsRune("@:+!", r) {
+				break
+			}
+		}
+		return key + "-" + value
+	})
+}
 
 // VerifyUnit runs `systemd-analyze verify` on the server against unitContent
-// before it is installed or activated, returning the verifier's output as an
-// error on failure. The unit is written under a temporary directory so a bad
-// unit never reaches /etc/systemd/system. Two transformations are applied to
-// the verified copy only:
+// (plus dropInContent, if non-empty) before either is installed or activated,
+// returning the verifier's output as an error on failure. The files are
+// written under a temporary directory so a bad unit or drop-in never reaches
+// /etc/systemd/system. Two transformations are applied to the verified copies
+// only:
 //
 //   - A template unit ("app@.service") is written as a concrete
 //     "app@verify.service" instance, which every systemd version can load
 //     directly (%i expands to "verify").
-//   - Exec* directives get the "-" ignore-failure prefix, which makes the
-//     verifier skip the executable-existence check. The executable only
-//     exists once a release is deployed, but directive syntax and values are
-//     still fully checked. (Verna-generated units never emit their own "-"
-//     prefix, so prepending is safe.)
-func VerifyUnit(client *ssh.Client, unitFileName, unitContent string) error {
+//   - Exec* directives get the "-" ignore-failure prefix (see
+//     prefixExecIgnoreFailure), which makes the verifier skip the
+//     executable-existence check. The executable only exists once a release
+//     is deployed, but directive syntax and values are still fully checked.
+//
+// The drop-in copy is written to "<tmp>/app@.service.d/50-verna-user.conf".
+// systemd-analyze prepends the verified unit's directory to the unit load
+// path, so this drop-in applies to the verify instance and — carrying the
+// same file name at higher path priority — shadows any drop-in already
+// installed under /etc/systemd/system, which stays on the load path. With an
+// empty dropInContent an already-installed drop-in is therefore still
+// included in verification, matching what systemd will actually load.
+func VerifyUnit(client *ssh.Client, unitFileName, unitContent, dropInContent string) error {
 	verifyName := strings.Replace(unitFileName, "@.", "@verify.", 1)
-	verifyContent := execDirectivePattern.ReplaceAllString(unitContent, "${1}-")
+	verifyContent := prefixExecIgnoreFailure(unitContent)
 
 	dir, err := client.Run("mktemp -d /tmp/verna-verify-XXXXXX")
 	if err != nil {
@@ -252,8 +360,29 @@ func VerifyUnit(client *ssh.Client, unitFileName, unitContent string) error {
 		return fmt.Errorf("writing unit for verification: %w", err)
 	}
 
-	if _, err := client.Run(fmt.Sprintf("systemd-analyze verify %q", verifyPath)); err != nil {
-		return fmt.Errorf("generated unit %s failed systemd-analyze verify: %w", unitFileName, err)
+	if dropInContent != "" {
+		dropInDir := fmt.Sprintf("%s/%s.d", dir, unitFileName)
+		if _, err := client.Run(fmt.Sprintf("mkdir -p %q", dropInDir)); err != nil {
+			return fmt.Errorf("creating drop-in dir for verification: %w", err)
+		}
+		verifyDropIn := prefixExecIgnoreFailure(dropInContent)
+		if err := client.Upload(strings.NewReader(verifyDropIn), dropInDir+"/"+UserDropInFileName); err != nil {
+			return fmt.Errorf("writing drop-in for verification: %w", err)
+		}
+	}
+
+	output, err := client.Run(fmt.Sprintf("systemd-analyze verify %q 2>&1", verifyPath))
+	if err != nil {
+		return fmt.Errorf("unit %s (with drop-in, if any) failed systemd-analyze verify: %w\n%s", unitFileName, err, strings.TrimSpace(output))
+	}
+	// systemd-analyze verify exits zero for many real problems — bad directive
+	// values, unknown keys, and unparsable drop-in sections are logged and
+	// "ignored" — so any diagnostic referencing the files under verification
+	// (they are always printed with a "path:line:" prefix) is also treated as
+	// failure. Diagnostics about other units on the system don't carry the
+	// temp dir path and pass through.
+	if strings.Contains(output, dir+"/") {
+		return fmt.Errorf("unit %s (with drop-in, if any) failed systemd-analyze verify:\n%s", unitFileName, strings.TrimSpace(output))
 	}
 	return nil
 }

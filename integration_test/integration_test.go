@@ -275,8 +275,9 @@ func cleanupServer() {
 	client.Run(fmt.Sprintf("systemctl stop %s@blue.service %s@green.service 2>/dev/null", testAppName, testAppName))
 	client.Run(fmt.Sprintf("systemctl disable %s@blue.service %s@green.service 2>/dev/null", testAppName, testAppName))
 
-	// Remove systemd unit file.
+	// Remove systemd unit file and drop-in directory.
 	client.Run(fmt.Sprintf("rm -f /etc/systemd/system/%s@.service", testAppName))
+	client.Run(fmt.Sprintf("rm -rf /etc/systemd/system/%s@.service.d", testAppName))
 	client.Run("systemctl daemon-reload")
 
 	// Remove Caddy route for test app.
@@ -657,6 +658,97 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	// SystemdDropIn — `config set --systemd-dropin-path` installs a user
+	// drop-in extending the app's unit. An invalid drop-in must be rejected by
+	// the systemd-analyze verify gate before it reaches disk; a valid one must
+	// take effect on the running service, round-trip through config get,
+	// survive drift detection in status, and clear when set to "".
+	t.Run("SystemdDropIn", func(t *testing.T) {
+		statusOut := runVernaOK(t, "app", "--app", testAppName, "status")
+		m := regexp.MustCompile(`Active:\s+(\w+)`).FindStringSubmatch(statusOut)
+		if m == nil {
+			t.Fatalf("could not determine active slot from status:\n%s", statusOut)
+		}
+		activeUnit := fmt.Sprintf("%s@%s.service", testAppName, m[1])
+		dropInDir := fmt.Sprintf("/etc/systemd/system/%s@.service.d", testAppName)
+
+		// An invalid drop-in (unterminated section header is a hard parse
+		// error) is rejected by the verify gate and never lands on disk.
+		badPath := filepath.Join(tmpDir, "dropin-bad.conf")
+		if err := os.WriteFile(badPath, []byte("[Service\nTasksMax=1024\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "config", "set",
+			"--systemd-dropin-path", badPath,
+		)
+		if !strings.Contains(stderr, "systemd-analyze verify") {
+			t.Fatalf("expected verify gate rejection, got: %s", stderr)
+		}
+		runOnServer(t, fmt.Sprintf("test ! -e %s", dropInDir))
+
+		// A valid drop-in overrides the base unit's TasksMax=4096.
+		goodPath := filepath.Join(tmpDir, "dropin.conf")
+		if err := os.WriteFile(goodPath, []byte("[Service]\nTasksMax=2048\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--systemd-dropin-path", goodPath,
+		)
+		out := runOnServer(t, fmt.Sprintf("systemctl show -p TasksMax %s", activeUnit))
+		if !strings.Contains(out, "TasksMax=2048") {
+			t.Fatalf("drop-in not in effect: %s", out)
+		}
+
+		// The content is stored in verna.json and readable via config get.
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "get", "systemd-dropin")
+		if !strings.Contains(out, "TasksMax=2048") {
+			t.Fatalf("systemd-dropin not saved: %q", out)
+		}
+
+		// Status detects drift between verna.json and the file on disk.
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "out of sync") {
+			t.Fatalf("status flags drift on a freshly-set drop-in: %s", out)
+		}
+		runOnServer(t, fmt.Sprintf("echo '# manual edit' >> %s/50-verna-user.conf", dropInDir))
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "out of sync") {
+			t.Fatalf("status did not flag drifted drop-in: %s", out)
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--systemd-dropin-path", goodPath,
+		)
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "out of sync") {
+			t.Fatalf("status still flags drift after reapplying: %s", out)
+		}
+
+		// Clearing removes the directory and lifts the override.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--systemd-dropin-path", "",
+		)
+		runOnServer(t, fmt.Sprintf("test ! -e %s", dropInDir))
+		out = runOnServer(t, fmt.Sprintf("systemctl show -p TasksMax %s", activeUnit))
+		if !strings.Contains(out, "TasksMax=4096") {
+			t.Fatalf("base unit TasksMax not restored after drop-in removal: %s", out)
+		}
+
+		// The app is still healthy after the restarts.
+		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
+		if !strings.Contains(healthOut, "ok") {
+			t.Fatalf("app not reachable through Caddy after drop-in changes: %s", healthOut)
+		}
+
+		// Leave a drop-in installed so AppDelete can verify it cleans up the
+		// directory.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--systemd-dropin-path", goodPath,
+		)
+	})
+	if t.Failed() {
+		return
+	}
+
 	// Logs
 	t.Run("Logs", func(t *testing.T) {
 		runVernaOK(t, "app", "--app", testAppName, "logs", "--lines", "5")
@@ -671,5 +763,8 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "deleted") {
 			t.Fatalf("app not deleted: %s", out)
 		}
+
+		// The drop-in directory left in place by SystemdDropIn is removed too.
+		runOnServer(t, fmt.Sprintf("test ! -e /etc/systemd/system/%s@.service.d", testAppName))
 	})
 }

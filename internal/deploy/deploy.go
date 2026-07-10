@@ -116,7 +116,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	if renderedHash != app.UnitContentHash {
 		fmt.Println("  Updating systemd unit...")
-		unitHash, err := systemd.InstallTemplateUnit(cfg.Client, unitCfg)
+		unitHash, err := systemd.InstallTemplateUnit(cfg.Client, unitCfg, app.SystemdDropIn)
 		if err != nil {
 			return nil, fmt.Errorf("updating systemd unit: %w", err)
 		}
