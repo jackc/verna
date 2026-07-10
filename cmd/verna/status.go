@@ -44,12 +44,14 @@ func newStatusCmd() *cobra.Command {
 			// would render (template changed, or the app predates hash
 			// stamping).
 			renderedHash, err := systemd.TemplateUnitHash(systemd.UnitConfig{
-				AppName:  appName,
-				User:     app.User,
-				Group:    app.Group,
-				RootDir:  defaultRootDir,
-				ExecPath: app.ExecPath,
-				ExecArgs: app.ExecArgs,
+				AppName:   appName,
+				User:      app.User,
+				Group:     app.Group,
+				RootDir:   defaultRootDir,
+				ExecPath:  app.ExecPath,
+				ExecArgs:  app.ExecArgs,
+				MemoryMax: app.MemoryMax,
+				CPUQuota:  app.CPUQuota,
 			})
 			if err == nil && renderedHash != app.UnitContentHash {
 				fmt.Println("Unit:       out of date — will update on next deploy")

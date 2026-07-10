@@ -224,16 +224,30 @@ subtest `UnitReconciliation` (drop the stored hash + plant an old-style unit
 file, `status` flags it, deploy rewrites the unit and stamps the hash, `status`
 clears). Integration tests written but not yet run against a real server.
 
-## Phase 3: Resource limit settings
+## Phase 3: Resource limit settings ✅ (completed 2026-07-10)
 
 App-level resource controls, emitted into the unit only when set:
 
-- [ ] `app init` / `app config set`: `--memory-max` (→ `MemoryMax=`),
+- [x] `app init` / `app config set`: `--memory-max` (→ `MemoryMax=`),
       `--cpu-quota` (→ `CPUQuota=`)
-- [ ] Store in `AppState` (`memory_max`, `cpu_quota`), pass values through
-      verbatim (systemd validates via Phase 2's `systemd-analyze verify`)
-- [ ] Changing them regenerates the unit + restarts, same path as `--exec-path`
-- [ ] Show in `app config list` / `get`
+- [x] Store in `AppState` (`memory_max`, `cpu_quota`), pass values through
+      verbatim (systemd validates via Phase 2's `systemd-analyze verify`;
+      client-side, `systemd.ValidateResourceValue` rejects only control
+      characters — the directive-injection vector. `%` is deliberately *not*
+      escaped: systemd does no specifier expansion on cgroup directives, so
+      `150%`/`80%` must pass through literally)
+- [x] Changing them regenerates the unit + restarts, same path as
+      `--exec-path` (shares the `needSystemdUpdate` path in `config set`,
+      including the active-slot health check; setting a value to `""` removes
+      the directive)
+- [x] Show in `app config list` / `get` (`memory-max`, `cpu-quota` keys)
+
+New/updated tests: `TestGenerateTemplateUnitResourceLimits` and
+`TestValidateResourceValue` in `internal/systemd`; integration subtest
+`ResourceLimits` (set limits, observe `MemoryMax`/`CPUQuotaPerSecUSec` in
+effect via `systemctl show`, config get round-trip, clear limits, observe
+`infinity`, app stays healthy). Integration suite run against a real server —
+all passing.
 
 ## Phase 4: User drop-in support
 

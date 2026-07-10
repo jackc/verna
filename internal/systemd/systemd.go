@@ -13,12 +13,14 @@ import (
 )
 
 type UnitConfig struct {
-	AppName  string
-	User     string
-	Group    string
-	RootDir  string
-	ExecPath string // relative path to executable within artifact dir (e.g. "bin/myapp")
-	ExecArgs []string
+	AppName   string
+	User      string
+	Group     string
+	RootDir   string
+	ExecPath  string // relative path to executable within artifact dir (e.g. "bin/myapp")
+	ExecArgs  []string
+	MemoryMax string // MemoryMax= value (e.g. "512M", "80%"); empty omits the directive
+	CPUQuota  string // CPUQuota= value (e.g. "150%"); empty omits the directive
 }
 
 // ExecStartValue renders the value of the ExecStart= directive. The executable
@@ -88,6 +90,23 @@ func ValidateExecPath(p string) error {
 	return nil
 }
 
+// ValidateResourceValue checks that a resource limit setting (MemoryMax=,
+// CPUQuota=) is safe to embed verbatim as a single-line directive value in a
+// root-owned unit file: no control characters (a newline would allow
+// injecting additional directives). The value itself is passed through to
+// systemd unchanged — semantic validation happens via `systemd-analyze
+// verify` when the unit is installed. Note that systemd does not perform
+// specifier expansion on these directives, so a literal `%` (as in "150%")
+// is correct and must not be escaped.
+func ValidateResourceValue(v string) error {
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("value must not contain control characters")
+		}
+	}
+	return nil
+}
+
 var templateUnitTmpl = template.Must(template.New("unit").Parse(`[Unit]
 Description={{.AppName}} (%i)
 After=network.target
@@ -110,6 +129,12 @@ SyslogIdentifier={{.AppName}}-%i
 # Resources
 LimitNOFILE=65536
 TasksMax=4096
+{{- if .MemoryMax}}
+MemoryMax={{.MemoryMax}}
+{{- end}}
+{{- if .CPUQuota}}
+CPUQuota={{.CPUQuota}}
+{{- end}}
 
 # Sandboxing
 NoNewPrivileges=yes

@@ -108,6 +108,8 @@ Options:
 - `--domain` (required, repeatable) — domain name(s) for the app
 - `--health-check-path` — health check endpoint path (default: `/health`)
 - `--exec-arg` — arguments appended to the executable in ExecStart (repeatable)
+- `--memory-max` — systemd `MemoryMax=` value (e.g. `512M`, `80%`); unset by default
+- `--cpu-quota` — systemd `CPUQuota=` value (e.g. `150%`); unset by default
 
 #### Caddy handle template
 
@@ -138,7 +140,9 @@ verna --ssh-host myserver app --app myapp config get exec-path
 verna --ssh-host myserver app --app myapp config set --domain newdomain.example.com --health-check-timeout 30
 ```
 
-Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path` or `--exec-arg` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
+Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path`, `--exec-arg`, `--memory-max`, or `--cpu-quota` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
+
+Resource limits (`--memory-max` → `MemoryMax=`, `--cpu-quota` → `CPUQuota=`) are passed through to systemd verbatim and emitted into the unit only when set; setting one to an empty string removes the limit.
 
 ### Manage environment variables
 

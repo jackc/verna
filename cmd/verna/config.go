@@ -48,6 +48,8 @@ func newConfigListCmd() *cobra.Command {
 			printSetting("health-check-timeout", fmt.Sprintf("%d", app.HealthCheckTimeout))
 			printSetting("release-retention", fmt.Sprintf("%d", app.ReleaseRetention))
 			printSetting("exec-args", strings.Join(app.ExecArgs, ", "))
+			printSetting("memory-max", app.MemoryMax)
+			printSetting("cpu-quota", app.CPUQuota)
 			printSetting("caddy-server", app.CaddyServer)
 			return nil
 		},
@@ -96,10 +98,14 @@ func newConfigGetCmd() *cobra.Command {
 				fmt.Println(app.ReleaseRetention)
 			case "exec-args":
 				fmt.Println(strings.Join(app.ExecArgs, ", "))
+			case "memory-max":
+				fmt.Println(app.MemoryMax)
+			case "cpu-quota":
+				fmt.Println(app.CPUQuota)
 			case "caddy-server":
 				fmt.Println(app.CaddyServer)
 			default:
-				return fmt.Errorf("unknown config key %q (valid keys: domains, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, caddy-server)", key)
+				return fmt.Errorf("unknown config key %q (valid keys: domains, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, caddy-server)", key)
 			}
 
 			return nil

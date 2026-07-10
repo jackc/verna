@@ -597,6 +597,66 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	// ResourceLimits — `config set --memory-max/--cpu-quota` regenerates the
+	// unit and restarts the active slot; the limits must be in effect on the
+	// running service, survive in config list/get, and clear when set to "".
+	t.Run("ResourceLimits", func(t *testing.T) {
+		statusOut := runVernaOK(t, "app", "--app", testAppName, "status")
+		m := regexp.MustCompile(`Active:\s+(\w+)`).FindStringSubmatch(statusOut)
+		if m == nil {
+			t.Fatalf("could not determine active slot from status:\n%s", statusOut)
+		}
+		activeUnit := fmt.Sprintf("%s@%s.service", testAppName, m[1])
+
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--memory-max", "512M", "--cpu-quota", "150%",
+		)
+
+		out := runOnServer(t, fmt.Sprintf("systemctl show -p MemoryMax -p CPUQuotaPerSecUSec %s", activeUnit))
+		if !strings.Contains(out, "MemoryMax=536870912") {
+			t.Fatalf("MemoryMax not in effect: %s", out)
+		}
+		// 150% of one CPU = 1.5s/s; formatting varies by systemd version
+		// ("1.5s" vs "1.500000s").
+		if !regexp.MustCompile(`CPUQuotaPerSecUSec=1\.5(00000)?s`).MatchString(out) {
+			t.Fatalf("CPUQuota not in effect: %s", out)
+		}
+
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "get", "memory-max")
+		if strings.TrimSpace(out) != "512M" {
+			t.Fatalf("memory-max not saved: %q", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "get", "cpu-quota")
+		if strings.TrimSpace(out) != "150%" {
+			t.Fatalf("cpu-quota not saved: %q", out)
+		}
+
+		// Clearing the settings removes the directives and lifts the limits.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--memory-max", "", "--cpu-quota", "",
+		)
+		unit := runOnServer(t, fmt.Sprintf("cat /etc/systemd/system/%s@.service", testAppName))
+		if strings.Contains(unit, "MemoryMax=") || strings.Contains(unit, "CPUQuota=") {
+			t.Fatalf("resource directives still in unit after clearing:\n%s", unit)
+		}
+		out = runOnServer(t, fmt.Sprintf("systemctl show -p MemoryMax -p CPUQuotaPerSecUSec %s", activeUnit))
+		if !strings.Contains(out, "MemoryMax=infinity") {
+			t.Fatalf("MemoryMax not lifted after clearing: %s", out)
+		}
+		if !strings.Contains(out, "CPUQuotaPerSecUSec=infinity") {
+			t.Fatalf("CPUQuota not lifted after clearing: %s", out)
+		}
+
+		// The app is still healthy after the restarts.
+		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
+		if !strings.Contains(healthOut, "ok") {
+			t.Fatalf("app not reachable through Caddy after resource limit changes: %s", healthOut)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
 	// Logs
 	t.Run("Logs", func(t *testing.T) {
 		runVernaOK(t, "app", "--app", testAppName, "logs", "--lines", "5")

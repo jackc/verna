@@ -100,6 +100,8 @@ func newAppInitCmd() *cobra.Command {
 		healthCheckTimeout int
 		releaseRetention   int
 		execArgs           []string
+		memoryMax          string
+		cpuQuota           string
 		caddyServer        string
 	)
 
@@ -130,6 +132,16 @@ func newAppInitCmd() *cobra.Command {
 			// Validate exec path.
 			if err := systemd.ValidateExecPath(execPath); err != nil {
 				return fmt.Errorf("invalid --exec-path: %w", err)
+			}
+
+			// Validate resource limits. Values are passed through to systemd
+			// verbatim; semantic validation happens via systemd-analyze verify
+			// when the unit is installed.
+			if err := systemd.ValidateResourceValue(memoryMax); err != nil {
+				return fmt.Errorf("invalid --memory-max: %w", err)
+			}
+			if err := systemd.ValidateResourceValue(cpuQuota); err != nil {
+				return fmt.Errorf("invalid --cpu-quota: %w", err)
 			}
 
 			// Connect to server.
@@ -188,12 +200,14 @@ func newAppInitCmd() *cobra.Command {
 			// Generate and install systemd template unit.
 			fmt.Println("Installing systemd unit...")
 			unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
-				AppName:  appName,
-				User:     systemUser,
-				Group:    systemUser,
-				RootDir:  defaultRootDir,
-				ExecPath: execPath,
-				ExecArgs: execArgs,
+				AppName:   appName,
+				User:      systemUser,
+				Group:     systemUser,
+				RootDir:   defaultRootDir,
+				ExecPath:  execPath,
+				ExecArgs:  execArgs,
+				MemoryMax: memoryMax,
+				CPUQuota:  cpuQuota,
 			})
 			if err != nil {
 				return err
@@ -228,6 +242,8 @@ func newAppInitCmd() *cobra.Command {
 				User:               systemUser,
 				Group:              systemUser,
 				ExecArgs:           execArgs,
+				MemoryMax:          memoryMax,
+				CPUQuota:           cpuQuota,
 				CaddyServer:        serverName,
 				UnitContentHash:    unitHash,
 				ActiveSlot:         "",
@@ -258,6 +274,8 @@ func newAppInitCmd() *cobra.Command {
 	cmd.Flags().IntVar(&healthCheckTimeout, "health-check-timeout", 15, "health check timeout in seconds")
 	cmd.Flags().IntVar(&releaseRetention, "release-retention", 5, "number of releases to retain")
 	cmd.Flags().StringArrayVar(&execArgs, "exec-arg", nil, "argument to append to the executable in ExecStart (repeatable)")
+	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%)")
+	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%)")
 	cmd.Flags().StringVar(&caddyServer, "caddy-server", "", "name of existing Caddy HTTP server to add routes to (auto-detected if only one exists)")
 
 	return cmd

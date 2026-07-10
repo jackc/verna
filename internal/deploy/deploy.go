@@ -101,12 +101,14 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	// health-check-gated exactly like release upgrades — on failure the old
 	// slot keeps serving under the old settings.
 	unitCfg := systemd.UnitConfig{
-		AppName:  cfg.AppName,
-		User:     app.User,
-		Group:    app.Group,
-		RootDir:  cfg.RootDir,
-		ExecPath: app.ExecPath,
-		ExecArgs: app.ExecArgs,
+		AppName:   cfg.AppName,
+		User:      app.User,
+		Group:     app.Group,
+		RootDir:   cfg.RootDir,
+		ExecPath:  app.ExecPath,
+		ExecArgs:  app.ExecArgs,
+		MemoryMax: app.MemoryMax,
+		CPUQuota:  app.CPUQuota,
 	}
 	renderedHash, err := systemd.TemplateUnitHash(unitCfg)
 	if err != nil {

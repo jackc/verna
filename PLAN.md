@@ -339,7 +339,7 @@ verna/
 - Generate and install systemd template unit
 - Configure initial Caddy route (via admin API, with server bootstrap)
 - Register app in `verna.json` with allocated ports
-- Flags: `--domain` (required, repeatable), `--exec-path` (required), `--caddy-handle-template`, `--health-check-path`, `--health-check-timeout`, `--release-retention`, `--exec-arg`
+- Flags: `--domain` (required, repeatable), `--exec-path` (required), `--caddy-handle-template`, `--health-check-path`, `--health-check-timeout`, `--release-retention`, `--exec-arg`, `--memory-max`, `--cpu-quota`
 
 ### Phase 5.5: Environment variable management (`verna app env`) ✓
 - `app env list <app>` — list all env vars (sorted `KEY=value`)

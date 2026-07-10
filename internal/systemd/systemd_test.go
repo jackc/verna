@@ -81,6 +81,91 @@ func TestGenerateTemplateUnitWithExecArgs(t *testing.T) {
 	}
 }
 
+func TestGenerateTemplateUnitResourceLimits(t *testing.T) {
+	base := UnitConfig{
+		AppName:  "myapp",
+		User:     "myapp",
+		Group:    "myapp",
+		RootDir:  "/var/lib/verna",
+		ExecPath: "bin/myapp",
+	}
+
+	// Unset limits are omitted entirely.
+	unit, err := GenerateTemplateUnit(base)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(unit, "MemoryMax=") {
+		t.Errorf("expected no MemoryMax= when unset, got:\n%s", unit)
+	}
+	if strings.Contains(unit, "CPUQuota=") {
+		t.Errorf("expected no CPUQuota= when unset, got:\n%s", unit)
+	}
+
+	// Set limits are passed through verbatim (% is not escaped: systemd does
+	// no specifier expansion on these directives).
+	cfg := base
+	cfg.MemoryMax = "512M"
+	cfg.CPUQuota = "150%"
+	unit, err = GenerateTemplateUnit(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(unit, "MemoryMax=512M\n") {
+		t.Errorf("expected MemoryMax=512M, got:\n%s", unit)
+	}
+	if !strings.Contains(unit, "CPUQuota=150%\n") {
+		t.Errorf("expected CPUQuota=150%%, got:\n%s", unit)
+	}
+
+	// One set without the other emits only the set directive.
+	cfg = base
+	cfg.MemoryMax = "80%"
+	unit, err = GenerateTemplateUnit(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(unit, "MemoryMax=80%\n") {
+		t.Errorf("expected MemoryMax=80%%, got:\n%s", unit)
+	}
+	if strings.Contains(unit, "CPUQuota=") {
+		t.Errorf("expected no CPUQuota= when unset, got:\n%s", unit)
+	}
+
+	// Setting a resource limit changes the unit hash (drives reconciliation).
+	baseHash, err := TemplateUnitHash(base)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	cfgHash, err := TemplateUnitHash(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if baseHash == cfgHash {
+		t.Error("expected different hash after MemoryMax change")
+	}
+}
+
+func TestValidateResourceValue(t *testing.T) {
+	valid := []string{"", "512M", "1G", "80%", "150%", "infinity"}
+	for _, v := range valid {
+		if err := ValidateResourceValue(v); err != nil {
+			t.Errorf("ValidateResourceValue(%q): unexpected error: %v", v, err)
+		}
+	}
+
+	invalid := []string{
+		"512M\nExecStart=/evil",
+		"512M\r",
+		"512\tM",
+	}
+	for _, v := range invalid {
+		if err := ValidateResourceValue(v); err == nil {
+			t.Errorf("ValidateResourceValue(%q): expected error, got nil", v)
+		}
+	}
+}
+
 func TestGenerateTemplateUnitWithHyphenatedName(t *testing.T) {
 	cfg := UnitConfig{
 		AppName:  "my-app",

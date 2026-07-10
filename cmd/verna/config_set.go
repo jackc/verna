@@ -20,12 +20,14 @@ func newConfigSetCmd() *cobra.Command {
 		healthCheckTimeout int
 		releaseRetention   int
 		execArgs           []string
+		memoryMax          string
+		cpuQuota           string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path or --exec-arg regenerate the systemd unit and restart the active slot.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, or --cpu-quota regenerate the systemd unit and restart the active slot.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -38,13 +40,24 @@ func newConfigSetCmd() *cobra.Command {
 			if !flags.Changed("domain") && !flags.Changed("exec-path") &&
 				!flags.Changed("health-check-path") &&
 				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
-				!flags.Changed("exec-arg") {
-				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, or --exec-arg)")
+				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") {
+				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, or --cpu-quota)")
 			}
 
 			if flags.Changed("exec-path") {
 				if err := systemd.ValidateExecPath(execPath); err != nil {
 					return fmt.Errorf("invalid --exec-path: %w", err)
+				}
+			}
+
+			if flags.Changed("memory-max") {
+				if err := systemd.ValidateResourceValue(memoryMax); err != nil {
+					return fmt.Errorf("invalid --memory-max: %w", err)
+				}
+			}
+			if flags.Changed("cpu-quota") {
+				if err := systemd.ValidateResourceValue(cpuQuota); err != nil {
+					return fmt.Errorf("invalid --cpu-quota: %w", err)
 				}
 			}
 
@@ -104,6 +117,18 @@ func newConfigSetCmd() *cobra.Command {
 				fmt.Printf("  Exec args: %v\n", execArgs)
 			}
 
+			if flags.Changed("memory-max") {
+				app.MemoryMax = memoryMax
+				needSystemdUpdate = true
+				fmt.Printf("  Memory max: %s\n", displayValue(memoryMax))
+			}
+
+			if flags.Changed("cpu-quota") {
+				app.CPUQuota = cpuQuota
+				needSystemdUpdate = true
+				fmt.Printf("  CPU quota: %s\n", displayValue(cpuQuota))
+			}
+
 			// Update Caddy route if domains changed.
 			if needCaddyUpdate {
 				fmt.Println("Updating Caddy route...")
@@ -128,17 +153,20 @@ func newConfigSetCmd() *cobra.Command {
 				}
 			}
 
-			// Regenerate systemd unit if exec path or exec args changed.
+			// Regenerate systemd unit if exec path, exec args, or resource
+			// limits changed.
 			var healthCheckErr error
 			if needSystemdUpdate {
 				fmt.Println("Regenerating systemd unit...")
 				unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
-					AppName:  appName,
-					User:     app.User,
-					Group:    app.Group,
-					RootDir:  defaultRootDir,
-					ExecPath: app.ExecPath,
-					ExecArgs: app.ExecArgs,
+					AppName:   appName,
+					User:      app.User,
+					Group:     app.Group,
+					RootDir:   defaultRootDir,
+					ExecPath:  app.ExecPath,
+					ExecArgs:  app.ExecArgs,
+					MemoryMax: app.MemoryMax,
+					CPUQuota:  app.CPUQuota,
 				})
 				if err != nil {
 					return err
@@ -184,6 +212,16 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().IntVar(&healthCheckTimeout, "health-check-timeout", 0, "health check timeout in seconds")
 	cmd.Flags().IntVar(&releaseRetention, "release-retention", 0, "number of releases to retain")
 	cmd.Flags().StringArrayVar(&execArgs, "exec-arg", nil, "argument to append to the executable in ExecStart (repeatable, replaces all existing args)")
+	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%); empty string removes the limit")
+	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%); empty string removes the limit")
 
 	return cmd
+}
+
+// displayValue renders a possibly-empty setting value for output.
+func displayValue(v string) string {
+	if v == "" {
+		return "(unset)"
+	}
+	return v
 }

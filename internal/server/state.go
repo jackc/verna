@@ -30,6 +30,8 @@ type AppState struct {
 	User               string               `json:"user"`
 	Group              string               `json:"group"`
 	ExecArgs           []string             `json:"exec_args,omitempty"`
+	MemoryMax          string               `json:"memory_max,omitempty"`
+	CPUQuota           string               `json:"cpu_quota,omitempty"`
 	CaddyServer        string               `json:"caddy_server"`
 	Env                map[string]string    `json:"env,omitempty"`
 	UnitContentHash    string               `json:"unit_content_hash,omitempty"`
