@@ -120,35 +120,57 @@ Tasks:
       `systemd-analyze security <app>@blue.service` exposure < 3.0 "OK".
       Written but not yet run against a real server.
 
-## Phase 2: Unit generation correctness
+## Phase 2: Unit generation correctness ✅ (completed 2026-07-10)
 
 Fixes for how the unit file is built and applied:
 
-- [ ] **Escape `ExecArgs` and `ExecPath` for systemd.** Currently args are
+- [x] **Escape `ExecArgs` and `ExecPath` for systemd.** Currently args are
       joined with spaces, unquoted and unescaped: spaces split args, `%` is
       interpreted as a specifier (`%i` expands to the slot name!), and a
       newline could inject unit directives into a root-owned file. Quote each
       arg (`"..."`, escape `\` and `"`), double `%` → `%%`. Apply the same
-      escaping to `ExecPath` in `ExecStart=`.
-- [ ] **Validate `--exec-path`** at `app init` / `app config set`: relative
+      escaping to `ExecPath` in `ExecStart=`. (Implemented as
+      `UnitConfig.ExecStartValue`; newline/CR/tab additionally become C-style
+      escapes, which systemd command lines support inside quoted words. Unit
+      files are now also written via stdin streaming instead of a shell
+      heredoc, closing the same injection vector at the transport layer.)
+- [x] **Validate `--exec-path`** at `app init` / `app config set`: relative
       path, no `..` traversal, no newline. (Server-side existence check
-      already happens at deploy.)
-- [ ] **Reserve the `VERNA_` env prefix** in `app env set`/`unset` (PORT is
+      already happens at deploy.) (`systemd.ValidateExecPath`; rejects all
+      control characters.)
+- [x] **Reserve the `VERNA_` env prefix** in `app env set`/`unset` (PORT is
       already reserved). `EnvironmentFile=` always overrides `Environment=`
       lines regardless of order, so a user-set `VERNA_SLOT` would silently
       clobber the real value.
-- [ ] **Verify units before activating them.** After writing the unit file (or
+- [x] **Verify units before activating them.** After writing the unit file (or
       a drop-in, Phase 4), run `systemd-analyze verify <unit>` server-side
       before `daemon-reload`/restart; abort with the verifier's output on
-      failure.
-- [ ] **Health-check after `app config set` restarts.** `config set
+      failure. (`systemd.VerifyUnit` verifies a copy under a temp dir *before*
+      the real unit is written, so a bad unit never reaches
+      `/etc/systemd/system`. The copy is written as a concrete
+      `<app>@verify.service` instance — loadable by any systemd version, no
+      dummy-instance support needed — and its `Exec*=` lines get the `-`
+      prefix so verification doesn't fail on the executable not existing
+      before the first deploy; syntax and directive values are still fully
+      checked.)
+- [x] **Health-check after `app config set` restarts.** `config set
       --exec-path/--exec-arg` restarts the *active* slot — the one place a bad
       value causes downtime with no blue/green protection. After the restart,
       run the same health check as deploy; on failure, print a loud error with
       remediation hint (fix the setting or `verna app deploy` a known-good
       release). The unit template is shared by both slots, so deferring the
       restart wouldn't protect the next deploy either — check-and-report is
-      the honest behavior.
+      the honest behavior. (State is still written on failure — the setting
+      *was* applied. Covered by the `ConfigSetBadExecPath` integration test:
+      bad exec path → loud failure, setting saved; restore → healthy again.
+      Note: `app env set/unset` also restarts the active slot and has no
+      health check yet — same treatment is a candidate follow-up.)
+
+New/updated tests: escaping and `ValidateExecPath` unit tests in
+`internal/systemd`, `validateEnvKey` unit test in `cmd/verna`, and integration
+subtests (CLI rejection of invalid exec paths and reserved env keys;
+`ConfigSetBadExecPath` round-trip). Integration tests written but not yet run
+against a real server.
 
 ## Phase 2.5: Unit reconciliation on deploy (upgrade path for existing apps)
 

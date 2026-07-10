@@ -10,6 +10,20 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// validateEnvKey rejects env var names that verna manages itself. PORT is
+// written to runtime.env, and VERNA_* is set via Environment= in the unit;
+// EnvironmentFile= always overrides Environment= regardless of order, so a
+// user-set VERNA_SLOT would silently clobber the real value.
+func validateEnvKey(key string) error {
+	if key == "PORT" {
+		return fmt.Errorf("PORT is reserved and managed by verna")
+	}
+	if strings.HasPrefix(key, "VERNA_") {
+		return fmt.Errorf("%s: the VERNA_ prefix is reserved and managed by verna", key)
+	}
+	return nil
+}
+
 func newEnvCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "env",
@@ -121,8 +135,8 @@ func newEnvSetCmd() *cobra.Command {
 				if key == "" {
 					return fmt.Errorf("invalid argument %q: key cannot be empty", arg)
 				}
-				if key == "PORT" {
-					return fmt.Errorf("PORT is reserved and managed by verna")
+				if err := validateEnvKey(key); err != nil {
+					return err
 				}
 				pairs[key] = val
 			}
@@ -174,8 +188,8 @@ func newEnvUnsetCmd() *cobra.Command {
 			keys := args
 
 			for _, key := range keys {
-				if key == "PORT" {
-					return fmt.Errorf("PORT is reserved and managed by verna")
+				if err := validateEnvKey(key); err != nil {
+					return err
 				}
 			}
 

@@ -102,7 +102,7 @@ verna --ssh-host myserver app --app myapp init --domain myapp.example.com --exec
 Creates the directory structure, system user, systemd template unit, and Caddy route on the server. Registers the app in `verna.json` with auto-assigned ports.
 
 Options:
-- `--exec-path` (required) — relative path to the executable within the artifact directory (e.g. `bin/myapp`)
+- `--exec-path` (required) — relative path to the executable within the artifact directory (e.g. `bin/myapp`); must not be absolute or contain `..`
 - `--caddy-handle-template-path` — path within the artifact where the Caddy handle template is stored (default: `deploy/caddy-handle-template.json`)
 - `--domain` (required, repeatable) — domain name(s) for the app
 - `--health-check-path` — health check endpoint path (default: `/health`)
@@ -137,6 +137,8 @@ verna --ssh-host myserver app --app myapp config get exec-path
 verna --ssh-host myserver app --app myapp config set --domain newdomain.example.com --health-check-timeout 30
 ```
 
+Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path` or `--exec-arg` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
+
 ### Manage environment variables
 
 ```sh
@@ -153,7 +155,7 @@ verna --ssh-host myserver app --app myapp env get DATABASE_URL
 verna --ssh-host myserver app --app myapp env unset SECRET_KEY
 ```
 
-Environment variables are stored in `verna.json` and written to each slot's `env/runtime.env` file. The `PORT` variable is reserved and managed automatically by verna.
+Environment variables are stored in `verna.json` and written to each slot's `env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna.
 
 ### Deploy
 

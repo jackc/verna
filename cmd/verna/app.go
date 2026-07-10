@@ -127,6 +127,11 @@ func newAppInitCmd() *cobra.Command {
 				return fmt.Errorf("at least one --domain is required")
 			}
 
+			// Validate exec path.
+			if err := systemd.ValidateExecPath(execPath); err != nil {
+				return fmt.Errorf("invalid --exec-path: %w", err)
+			}
+
 			// Connect to server.
 			client, err := connectToServer()
 			if err != nil {
@@ -183,20 +188,24 @@ func newAppInitCmd() *cobra.Command {
 			// Generate and install systemd template unit.
 			fmt.Println("Installing systemd unit...")
 			unitContent, err := systemd.GenerateTemplateUnit(systemd.UnitConfig{
-				AppName:    appName,
-				User:       systemUser,
-				Group:      systemUser,
-				RootDir:    defaultRootDir,
+				AppName:  appName,
+				User:     systemUser,
+				Group:    systemUser,
+				RootDir:  defaultRootDir,
 				ExecPath: execPath,
-				ExecArgs:   execArgs,
+				ExecArgs: execArgs,
 			})
 			if err != nil {
 				return fmt.Errorf("generating systemd unit: %w", err)
 			}
 
-			unitPath := fmt.Sprintf("/etc/systemd/system/%s@.service", appName)
-			writeUnitCmd := fmt.Sprintf("cat <<'UNIT_EOF' | tee %s > /dev/null\n%sUNIT_EOF", unitPath, unitContent)
-			if _, err := client.Run(writeUnitCmd); err != nil {
+			unitFileName := fmt.Sprintf("%s@.service", appName)
+			if err := systemd.VerifyUnit(client, unitFileName, unitContent); err != nil {
+				return err
+			}
+
+			unitPath := "/etc/systemd/system/" + unitFileName
+			if err := client.Upload(strings.NewReader(unitContent), unitPath); err != nil {
 				return fmt.Errorf("writing systemd unit: %w", err)
 			}
 

@@ -30,7 +30,7 @@ func TestGenerateTemplateUnit(t *testing.T) {
 		{"group", "Group=myapp"},
 		{"working dir", "WorkingDirectory=/var/lib/verna/apps/myapp/slots/%i"},
 		{"env file", "EnvironmentFile=/var/lib/verna/apps/myapp/slots/%i/.verna/env/runtime.env"},
-		{"exec start", "ExecStart=/var/lib/verna/apps/myapp/slots/%i/bin/myapp"},
+		{"exec start", `ExecStart="/var/lib/verna/apps/myapp/slots/%i/bin/myapp"`},
 		{"verna app env", "Environment=VERNA_APP=myapp"},
 		{"verna slot env", "Environment=VERNA_SLOT=%i"},
 		{"stop timeout", "TimeoutStopSec=30"},
@@ -75,7 +75,7 @@ func TestGenerateTemplateUnitWithExecArgs(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	expected := "ExecStart=/var/lib/verna/apps/myapp/slots/%i/bin/myapp --config /etc/myapp.toml"
+	expected := `ExecStart="/var/lib/verna/apps/myapp/slots/%i/bin/myapp" "--config" "/etc/myapp.toml"`
 	if !strings.Contains(unit, expected) {
 		t.Errorf("expected unit to contain %q, got:\n%s", expected, unit)
 	}
@@ -98,7 +98,7 @@ func TestGenerateTemplateUnitWithHyphenatedName(t *testing.T) {
 	if !strings.Contains(unit, "Description=my-app (%i)") {
 		t.Error("expected description to contain hyphenated app name")
 	}
-	if !strings.Contains(unit, "ExecStart=/var/lib/verna/apps/my-app/slots/%i/bin/my-app") {
+	if !strings.Contains(unit, `ExecStart="/var/lib/verna/apps/my-app/slots/%i/bin/my-app"`) {
 		t.Error("expected exec start to contain hyphenated app name")
 	}
 }
@@ -117,8 +117,97 @@ func TestGenerateTemplateUnitCustomExecPath(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	expected := "ExecStart=/var/lib/verna/apps/myapp/slots/%i/server/myapp"
+	expected := `ExecStart="/var/lib/verna/apps/myapp/slots/%i/server/myapp"`
 	if !strings.Contains(unit, expected) {
 		t.Errorf("expected unit to contain %q, got:\n%s", expected, unit)
+	}
+}
+
+func TestExecStartValueEscaping(t *testing.T) {
+	tests := []struct {
+		name     string
+		execPath string
+		execArgs []string
+		expected string
+	}{
+		{
+			name:     "arg with spaces stays one word",
+			execPath: "bin/myapp",
+			execArgs: []string{"--name", "hello world"},
+			expected: `"/var/lib/verna/apps/myapp/slots/%i/bin/myapp" "--name" "hello world"`,
+		},
+		{
+			name:     "percent is doubled so %i does not expand",
+			execPath: "bin/myapp",
+			execArgs: []string{"--fmt", "100%i"},
+			expected: `"/var/lib/verna/apps/myapp/slots/%i/bin/myapp" "--fmt" "100%%i"`,
+		},
+		{
+			name:     "quotes and backslashes are escaped",
+			execPath: "bin/myapp",
+			execArgs: []string{`say "hi"`, `back\slash`},
+			expected: `"/var/lib/verna/apps/myapp/slots/%i/bin/myapp" "say \"hi\"" "back\\slash"`,
+		},
+		{
+			name:     "newline and tab become C escapes, not literal line breaks",
+			execPath: "bin/myapp",
+			execArgs: []string{"a\nb", "c\td"},
+			expected: `"/var/lib/verna/apps/myapp/slots/%i/bin/myapp" "a\nb" "c\td"`,
+		},
+		{
+			name:     "exec path with percent and space",
+			execPath: "dir with space/my%app",
+			execArgs: nil,
+			expected: `"/var/lib/verna/apps/myapp/slots/%i/dir with space/my%%app"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := UnitConfig{
+				AppName:  "myapp",
+				User:     "myapp",
+				Group:    "myapp",
+				RootDir:  "/var/lib/verna",
+				ExecPath: tt.execPath,
+				ExecArgs: tt.execArgs,
+			}
+			if got := cfg.ExecStartValue(); got != tt.expected {
+				t.Errorf("ExecStartValue() = %s, want %s", got, tt.expected)
+			}
+			unit, err := GenerateTemplateUnit(cfg)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(unit, "ExecStart="+tt.expected+"\n") {
+				t.Errorf("expected unit to contain ExecStart=%s on its own line, got:\n%s", tt.expected, unit)
+			}
+		})
+	}
+}
+
+func TestValidateExecPath(t *testing.T) {
+	valid := []string{"bin/myapp", "server", "a/b/c", "bin/my app", "bin/app..v2"}
+	for _, p := range valid {
+		if err := ValidateExecPath(p); err != nil {
+			t.Errorf("ValidateExecPath(%q): unexpected error: %v", p, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"/abs/path",
+		"..",
+		"../escape",
+		"bin/../../etc/shadow",
+		"bin/..",
+		"bin\nExecStart=/evil",
+		"bin\tapp",
+		"bin\rapp",
+	}
+	for _, p := range invalid {
+		if err := ValidateExecPath(p); err == nil {
+			t.Errorf("ValidateExecPath(%q): expected error, got nil", p)
+		}
 	}
 }

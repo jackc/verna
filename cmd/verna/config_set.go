@@ -2,8 +2,12 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"strings"
+	"time"
 
 	"github.com/jackc/verna/internal/caddy"
+	"github.com/jackc/verna/internal/health"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
@@ -37,6 +41,12 @@ func newConfigSetCmd() *cobra.Command {
 				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
 				!flags.Changed("exec-arg") {
 				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, or --exec-arg)")
+			}
+
+			if flags.Changed("exec-path") {
+				if err := systemd.ValidateExecPath(execPath); err != nil {
+					return fmt.Errorf("invalid --exec-path: %w", err)
+				}
 			}
 
 			client, err := connectToServer()
@@ -120,6 +130,7 @@ func newConfigSetCmd() *cobra.Command {
 			}
 
 			// Regenerate systemd unit if exec path or exec args changed.
+			var healthCheckErr error
 			if needSystemdUpdate {
 				fmt.Println("Regenerating systemd unit...")
 				unitContent, err := systemd.GenerateTemplateUnit(systemd.UnitConfig{
@@ -134,9 +145,13 @@ func newConfigSetCmd() *cobra.Command {
 					return fmt.Errorf("generating systemd unit: %w", err)
 				}
 
-				unitPath := fmt.Sprintf("/etc/systemd/system/%s@.service", appName)
-				writeUnitCmd := fmt.Sprintf("cat <<'UNIT_EOF' | tee %s > /dev/null\n%sUNIT_EOF", unitPath, unitContent)
-				if _, err := client.Run(writeUnitCmd); err != nil {
+				unitFileName := fmt.Sprintf("%s@.service", appName)
+				if err := systemd.VerifyUnit(client, unitFileName, unitContent); err != nil {
+					return err
+				}
+
+				unitPath := "/etc/systemd/system/" + unitFileName
+				if err := client.Upload(strings.NewReader(unitContent), unitPath); err != nil {
 					return fmt.Errorf("writing systemd unit: %w", err)
 				}
 
@@ -144,19 +159,32 @@ func newConfigSetCmd() *cobra.Command {
 					return fmt.Errorf("reloading systemd: %w", err)
 				}
 
-				// Restart active slot if deployed.
+				// Restart active slot if deployed. This is the one restart with no
+				// blue/green protection, so health-check it and report loudly.
 				if app.ActiveSlot != "" {
 					unitName := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
 					fmt.Printf("Restarting %s...\n", unitName)
 					if _, err := client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
-						return fmt.Errorf("restarting %s: %w", unitName, err)
+						healthCheckErr = fmt.Errorf("restarting %s: %w", unitName, err)
+					} else {
+						port := app.Slots[app.ActiveSlot].Port
+						timeout := time.Duration(app.HealthCheckTimeout) * time.Second
+						fmt.Printf("Waiting for health check (http://127.0.0.1:%d%s)...\n", port, app.HealthCheckPath)
+						healthCheckErr = health.WaitForHealthy(client, port, app.HealthCheckPath, timeout)
 					}
 				}
 			}
 
-			// Write updated state.
+			// Write updated state. The settings were applied even if the restart
+			// or health check failed, so verna.json must reflect them.
 			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
+			}
+
+			if healthCheckErr != nil {
+				fmt.Fprintf(os.Stderr, "\nERROR: the active slot (%s) is not healthy after the restart: %v\n", app.ActiveSlot, healthCheckErr)
+				fmt.Fprintf(os.Stderr, "The app may be DOWN. Fix the setting with `verna app config set`, or deploy a known-good release with `verna app deploy`. Check `verna app logs` for details.\n")
+				return fmt.Errorf("settings were saved, but the active slot failed its health check")
 			}
 
 			fmt.Println("Settings updated.")

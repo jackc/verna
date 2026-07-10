@@ -380,6 +380,12 @@ func TestFullLifecycle(t *testing.T) {
 		if strings.TrimSpace(out) != "20" {
 			t.Fatalf("health-check-timeout not updated: %q", out)
 		}
+
+		// Invalid exec paths are rejected before anything reaches the server.
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "config", "set", "--exec-path", "../evil")
+		if !strings.Contains(stderr, "invalid --exec-path") {
+			t.Fatalf("expected exec-path validation error, got: %s", stderr)
+		}
 	})
 	if t.Failed() {
 		return
@@ -404,6 +410,13 @@ func TestFullLifecycle(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error getting unset BAZ")
 		}
+
+		// PORT and the VERNA_ prefix are reserved.
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "env", "set", "VERNA_SLOT=evil")
+		if !strings.Contains(stderr, "reserved") {
+			t.Fatalf("expected VERNA_ prefix rejection, got: %s", stderr)
+		}
+		runVernaFail(t, "app", "--app", testAppName, "env", "set", "PORT=1234")
 	})
 	if t.Failed() {
 		return
@@ -498,6 +511,34 @@ func TestFullLifecycle(t *testing.T) {
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
 		if !strings.Contains(healthOut, "ok") {
 			t.Fatalf("app not reachable through Caddy after rollback: %s", healthOut)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// ConfigSetBadExecPath — `config set --exec-path` restarts the active slot
+	// with no blue/green protection; a bad value must be reported loudly as a
+	// failed health check, and a corrected value must bring the app back.
+	t.Run("ConfigSetBadExecPath", func(t *testing.T) {
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "config", "set",
+			"--exec-path", "does-not-exist",
+		)
+		if !strings.Contains(stderr, "not healthy after the restart") {
+			t.Fatalf("expected loud health-check failure, got: %s", stderr)
+		}
+
+		// The setting was still saved — check-and-report, not rollback.
+		out := runVernaOK(t, "app", "--app", testAppName, "config", "get", "exec-path")
+		if strings.TrimSpace(out) != "does-not-exist" {
+			t.Fatalf("exec-path not saved after failed health check: %q", out)
+		}
+
+		// Restoring a good exec path restarts the slot and passes the health check.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set", "--exec-path", "testapp")
+		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
+		if !strings.Contains(healthOut, "ok") {
+			t.Fatalf("app not reachable through Caddy after exec-path restore: %s", healthOut)
 		}
 	})
 	if t.Failed() {
