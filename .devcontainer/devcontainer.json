@@ -6,6 +6,15 @@
 
 	"initializeCommand": "docker volume create devstate-shared-verna >/dev/null",
 
+  // Features to add to the dev container. More info: https://containers.dev/features.
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "installZsh": true,
+      "configureZshAsDefaultShell": true
+    },
+    "ghcr.io/devcontainers-extra/features/mise:1": {}
+  },
+
 	"containerEnv": {
 		"CLAUDE_CONFIG_DIR": "/persist/shared/claude",
 		"GOPATH":            "/persist/shared/go",
