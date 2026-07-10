@@ -187,7 +187,7 @@ func newAppInitCmd() *cobra.Command {
 
 			// Generate and install systemd template unit.
 			fmt.Println("Installing systemd unit...")
-			unitContent, err := systemd.GenerateTemplateUnit(systemd.UnitConfig{
+			unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
 				AppName:  appName,
 				User:     systemUser,
 				Group:    systemUser,
@@ -196,21 +196,7 @@ func newAppInitCmd() *cobra.Command {
 				ExecArgs: execArgs,
 			})
 			if err != nil {
-				return fmt.Errorf("generating systemd unit: %w", err)
-			}
-
-			unitFileName := fmt.Sprintf("%s@.service", appName)
-			if err := systemd.VerifyUnit(client, unitFileName, unitContent); err != nil {
 				return err
-			}
-
-			unitPath := "/etc/systemd/system/" + unitFileName
-			if err := client.Upload(strings.NewReader(unitContent), unitPath); err != nil {
-				return fmt.Errorf("writing systemd unit: %w", err)
-			}
-
-			if _, err := client.Run("systemctl daemon-reload"); err != nil {
-				return fmt.Errorf("reloading systemd: %w", err)
 			}
 
 			// Configure Caddy route.
@@ -243,6 +229,7 @@ func newAppInitCmd() *cobra.Command {
 				Group:              systemUser,
 				ExecArgs:           execArgs,
 				CaddyServer:        serverName,
+				UnitContentHash:    unitHash,
 				ActiveSlot:         "",
 				Slots: map[string]server.SlotState{
 					"blue":  {Port: bluePort},

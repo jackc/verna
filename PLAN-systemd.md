@@ -172,7 +172,7 @@ subtests (CLI rejection of invalid exec paths and reserved env keys;
 `ConfigSetBadExecPath` round-trip). Integration tests written but not yet run
 against a real server.
 
-## Phase 2.5: Unit reconciliation on deploy (upgrade path for existing apps)
+## Phase 2.5: Unit reconciliation on deploy (upgrade path for existing apps) ✅ (completed 2026-07-10)
 
 Unit files are currently written once at `app init` and rewritten only by
 `app config set --exec-path/--exec-arg`. Without a migration mechanism,
@@ -182,14 +182,19 @@ improvement) — new verna releases would only benefit newly-initialized apps.
 Approach: treat the unit file as **derived state and reconcile it on every
 deploy**, immediately before enabling/restarting the target slot's unit:
 
-- [ ] Render the unit from the current template + `AppState`; compare against
+- [x] Render the unit from the current template + `AppState`; compare against
       a stored hash of the last-written unit in `verna.json`
       (`unit_content_hash` per app); if different (template changed, or the
       file was never stamped — the pre-upgrade case), rewrite the unit,
       `systemd-analyze verify`, `daemon-reload`, and update the hash
-- [ ] `app config set` keeps regenerating immediately, as today (and stamps
-      the same hash)
-- [ ] `verna status` flags an app whose stored hash doesn't match what the
+      (deploy step 9; the generate/verify/install/reload sequence is now the
+      shared `systemd.InstallTemplateUnit`, used by `app init`, `app config
+      set`, and deploy. If the deploy aborts after reconciling, the hash is
+      not persisted — the next deploy just rewrites the identical unit again;
+      reconciliation is idempotent.)
+- [x] `app config set` keeps regenerating immediately, as today (and stamps
+      the same hash); `app init` stamps the hash at creation
+- [x] `verna status` flags an app whose stored hash doesn't match what the
       current verna version would render ("unit out of date — will update on
       next deploy")
 
@@ -213,6 +218,11 @@ Alternative considered: an explicit `verna app sync` command. Rejected as the
 primary mechanism (users forget to run it; reconcile-on-deploy is idempotent
 and self-healing), but the `status` warning above keeps the pending change
 visible.
+
+New/updated tests: `TestTemplateUnitHash` in `internal/systemd`; integration
+subtest `UnitReconciliation` (drop the stored hash + plant an old-style unit
+file, `status` flags it, deploy rewrites the unit and stamps the hash, `status`
+clears). Integration tests written but not yet run against a real server.
 
 ## Phase 3: Resource limit settings
 
@@ -253,7 +263,7 @@ Foundation for timers (Phase 6), and useful on its own for humans and other
 tooling on the box.
 
 - [ ] Maintain `apps/<app>/slots/active -> <slot dir>` updated at the moment
-      traffic switches: deploy step 11 (Caddy switch) and the rollback
+      traffic switches: deploy step 12 (Caddy switch) and the rollback
       equivalent
 - [ ] `verna.json` remains the source of truth; the symlink is derived state.
       `server init`-style repair: deploy/rollback always rewrite it
@@ -353,7 +363,7 @@ SSH command.
       same env/sandbox as the app, `ExecStart` through `slots/%i` (the target
       slot, not `active` — it must run against the new release)
 - [ ] Deploy runs it between runtime.env write (step 8) and unit restart
-      (step 9): `systemctl start <app>-deploy-hook@<slot>` (oneshot start
+      (step 10): `systemctl start <app>-deploy-hook@<slot>` (oneshot start
       blocks until completion); non-zero exit aborts the deploy — old slot
       stays live
 - [ ] Rollback does *not* run the hook (rolling back a release must not re-run

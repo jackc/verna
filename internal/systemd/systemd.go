@@ -2,6 +2,8 @@ package systemd
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -145,6 +147,52 @@ func GenerateTemplateUnit(cfg UnitConfig) (string, error) {
 		return "", err
 	}
 	return buf.String(), nil
+}
+
+// UnitContentHash returns the hash of a rendered unit file as stored in
+// verna.json (AppState.UnitContentHash). The unit file is derived state: a
+// stored hash that differs from the current render means the unit is out of
+// date (the template changed in a newer verna, or the app predates hash
+// stamping) and will be reconciled on the next deploy.
+func UnitContentHash(unitContent string) string {
+	sum := sha256.Sum256([]byte(unitContent))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// TemplateUnitHash renders the template unit for cfg and returns its content
+// hash without touching the server.
+func TemplateUnitHash(cfg UnitConfig) (string, error) {
+	unitContent, err := GenerateTemplateUnit(cfg)
+	if err != nil {
+		return "", err
+	}
+	return UnitContentHash(unitContent), nil
+}
+
+// InstallTemplateUnit renders the template unit for cfg, verifies it with
+// systemd-analyze before it reaches /etc/systemd/system, installs it, and
+// reloads systemd. It returns the installed unit's content hash for stamping
+// into verna.json.
+func InstallTemplateUnit(client *ssh.Client, cfg UnitConfig) (string, error) {
+	unitContent, err := GenerateTemplateUnit(cfg)
+	if err != nil {
+		return "", fmt.Errorf("generating systemd unit: %w", err)
+	}
+
+	unitFileName := fmt.Sprintf("%s@.service", cfg.AppName)
+	if err := VerifyUnit(client, unitFileName, unitContent); err != nil {
+		return "", err
+	}
+
+	if err := client.Upload(strings.NewReader(unitContent), "/etc/systemd/system/"+unitFileName); err != nil {
+		return "", fmt.Errorf("writing systemd unit: %w", err)
+	}
+
+	if _, err := client.Run("systemctl daemon-reload"); err != nil {
+		return "", fmt.Errorf("reloading systemd: %w", err)
+	}
+
+	return UnitContentHash(unitContent), nil
 }
 
 var execDirectivePattern = regexp.MustCompile(`(?m)^(Exec[A-Za-z]+=)`)

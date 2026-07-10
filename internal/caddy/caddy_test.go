@@ -83,10 +83,10 @@ func TestBuildRouteJSON_MultipleDomains(t *testing.T) {
 
 func TestBuildRouteJSON_CustomTemplate(t *testing.T) {
 	cfg := RouteConfig{
-		AppName: "myapp",
-		Domains: []string{"myapp.example.com"},
-		Port:    18001,
-		SlotDir: "/var/lib/verna/apps/myapp/slots/blue",
+		AppName:             "myapp",
+		Domains:             []string{"myapp.example.com"},
+		Port:                18001,
+		SlotDir:             "/var/lib/verna/apps/myapp/slots/blue",
 		CaddyHandleTemplate: `[{"handler":"subroute","routes":[{"handle":[{"handler":"file_server","root":"{{.SlotDir}}/public","pass_thru":true}]},{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"{{.Dial}}"}]}]}]}]`,
 	}
 

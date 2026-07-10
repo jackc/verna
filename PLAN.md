@@ -222,6 +222,8 @@ Release IDs are generated from deploy timestamp + SHA-256 hash prefix of the tar
 4a. Validate executable exists and is executable
 5. Update inactive slot symlink -> new release
 6. Write slot env file (PORT, app env vars)
+6a. Reconcile systemd unit (rewrite + verify + daemon-reload if the current
+    template renders differently from the stored unit_content_hash)
 7. Start/restart inactive slot's systemd unit
 8. Health check: GET http://127.0.0.1:<slot-port>/health
 9. On success: PATCH Caddy upstream to new slot's port
@@ -355,7 +357,7 @@ verna/
 - Caddy static asset strategy: `/assets/*` gets immutable cache, other static files get `no-cache` with `pass_thru` to reverse proxy
 
 ### Phase 7: Deploy command ✓
-- `internal/deploy/deploy.go` — 13-step deploy state machine: upload, unpack, validate executable, chown, symlink, env, systemd restart, health check, Caddy switch, stop old slot, update state, prune
+- `internal/deploy/deploy.go` — deploy state machine: upload, unpack, validate executable, chown, symlink, env, reconcile systemd unit, systemd restart, health check, Caddy switch, stop old slot, update state, prune
 - `internal/health/health.go` — `WaitForHealthy()` polls health endpoint over SSH with 500ms interval
 - `internal/caddy/caddy.go` — `UpdateAppRoute()` replaces route via PATCH `/id/verna_<app>`; route handle block is rendered from a Go text/template with `{{.Dial}}` and `{{.SlotDir}}` variables
 - Fail-safe: if health check fails, failed slot is stopped, old slot stays live, state unchanged

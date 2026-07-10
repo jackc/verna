@@ -17,13 +17,14 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 3. Unpack into an immutable release directory
 4. Validate the executable exists and is executable
 5. Update the slot's symlink to the new release
-6. Restart the slot's systemd unit
-7. Health check the new instance
-8. Switch Caddy's upstream to the new slot
-9. Stop the old slot
-10. Prune old releases beyond retention limit
+6. Update the app's systemd unit if this verna version generates it differently (e.g. after a verna upgrade)
+7. Restart the slot's systemd unit
+8. Health check the new instance
+9. Switch Caddy's upstream to the new slot
+10. Stop the old slot
+11. Prune old releases beyond retention limit
 
-If the health check fails, the old slot stays live — nothing changes.
+If the health check fails, the old slot stays live — nothing changes. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
 
 ## Installation
 

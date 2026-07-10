@@ -40,7 +40,10 @@ Verna-managed files within a release/slot directory are stored under a `.verna/`
 - `.verna/caddy-handle-template.json` — the Caddy handle template used for this deployment
 
 ### Deploy state machine
-The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). If anything fails before the Caddy switch, the old slot stays live.
+The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, reconcile the systemd unit, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). If anything fails before the Caddy switch, the old slot stays live.
+
+### Systemd unit as derived state
+The per-app template unit (`<app>@.service`) is generated from the current verna template + app config. `verna.json` stores a `unit_content_hash` per app; every deploy re-renders the unit and, on hash mismatch (template changed in a newer verna, or the app predates stamping), rewrites it (verify + daemon-reload) right before restarting the target slot — so template upgrades are health-check-gated like release upgrades. `systemd.InstallTemplateUnit` is the shared generate/verify/install/reload path used by `app init`, `app config set`, and deploy; `verna status` flags apps whose unit is out of date.
 
 ### CLI
 Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app config {list,set}`, `app env {list,get,set,unset}`, `deploy`, `status`, `rollback`, `logs`, `prune`.

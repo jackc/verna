@@ -25,10 +25,10 @@ func TestPruneReleasesSelection(t *testing.T) {
 			wantRemove: nil,
 		},
 		{
-			name:      "more than retention, oldest removed",
-			releases:  []string{"20260301T000000Z-aaa", "20260302T000000Z-bbb", "20260303T000000Z-ccc"},
-			retention: 2,
-			inUse:     map[string]bool{},
+			name:       "more than retention, oldest removed",
+			releases:   []string{"20260301T000000Z-aaa", "20260302T000000Z-bbb", "20260303T000000Z-ccc"},
+			retention:  2,
+			inUse:      map[string]bool{},
 			wantRemove: []string{"20260301T000000Z-aaa"},
 		},
 		{
@@ -39,10 +39,10 @@ func TestPruneReleasesSelection(t *testing.T) {
 			wantRemove: nil,
 		},
 		{
-			name:      "mixed: some removable, some in-use",
-			releases:  []string{"20260301T000000Z-aaa", "20260302T000000Z-bbb", "20260303T000000Z-ccc", "20260304T000000Z-ddd", "20260305T000000Z-eee"},
-			retention: 3,
-			inUse:     map[string]bool{"20260302T000000Z-bbb": true},
+			name:       "mixed: some removable, some in-use",
+			releases:   []string{"20260301T000000Z-aaa", "20260302T000000Z-bbb", "20260303T000000Z-ccc", "20260304T000000Z-ddd", "20260305T000000Z-eee"},
+			retention:  3,
+			inUse:      map[string]bool{"20260302T000000Z-bbb": true},
 			wantRemove: []string{"20260301T000000Z-aaa"},
 		},
 	}

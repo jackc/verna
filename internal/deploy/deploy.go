@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/verna/internal/health"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/ssh"
+	"github.com/jackc/verna/internal/systemd"
 )
 
 type DeployConfig struct {
@@ -92,7 +93,35 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("writing runtime.env: %w", err)
 	}
 
-	// Step 9: Enable and restart systemd unit.
+	// Step 9: Reconcile the systemd unit. The unit file is derived state: if
+	// the current verna template renders differently from what was last
+	// written (the template changed in a newer verna release, or the app
+	// predates hash stamping), rewrite it now. The new unit first takes effect
+	// on the target (inactive) slot's restart below, so template upgrades are
+	// health-check-gated exactly like release upgrades — on failure the old
+	// slot keeps serving under the old settings.
+	unitCfg := systemd.UnitConfig{
+		AppName:  cfg.AppName,
+		User:     app.User,
+		Group:    app.Group,
+		RootDir:  cfg.RootDir,
+		ExecPath: app.ExecPath,
+		ExecArgs: app.ExecArgs,
+	}
+	renderedHash, err := systemd.TemplateUnitHash(unitCfg)
+	if err != nil {
+		return nil, fmt.Errorf("generating systemd unit: %w", err)
+	}
+	if renderedHash != app.UnitContentHash {
+		fmt.Println("  Updating systemd unit...")
+		unitHash, err := systemd.InstallTemplateUnit(cfg.Client, unitCfg)
+		if err != nil {
+			return nil, fmt.Errorf("updating systemd unit: %w", err)
+		}
+		app.UnitContentHash = unitHash
+	}
+
+	// Step 10: Enable and restart systemd unit.
 	fmt.Printf("  Starting %s...\n", unitName)
 	if _, err := cfg.Client.Run(fmt.Sprintf("systemctl enable %s", unitName)); err != nil {
 		return nil, fmt.Errorf("enabling %s: %w", unitName, err)
@@ -101,7 +130,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("restarting %s: %w", unitName, err)
 	}
 
-	// Step 10: Health check.
+	// Step 11: Health check.
 	healthTimeout := time.Duration(app.HealthCheckTimeout) * time.Second
 	fmt.Printf("  Waiting for health check (http://127.0.0.1:%d%s)...\n", targetPort, app.HealthCheckPath)
 	if err := health.WaitForHealthy(cfg.Client, targetPort, app.HealthCheckPath, healthTimeout); err != nil {
@@ -111,7 +140,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	fmt.Println("  Health check passed")
 
-	// Step 11: Update Caddy route.
+	// Step 12: Update Caddy route.
 	fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, targetPort)
 	routeCfg := caddy.RouteConfig{
 		AppName:             cfg.AppName,
@@ -125,7 +154,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("updating Caddy route: %w", err)
 	}
 
-	// Step 12: Stop and disable old slot (skip on first deploy).
+	// Step 13: Stop and disable old slot (skip on first deploy).
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
@@ -137,7 +166,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 13: Update verna.json.
+	// Step 14: Update verna.json.
 	slot := app.Slots[targetSlot]
 	slot.Release = cfg.ReleaseID
 	slot.DeployedAt = time.Now().UTC().Format(time.RFC3339)
@@ -148,7 +177,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		fmt.Printf("  Warning: failed to write state: %v\n", err)
 	}
 
-	// Step 14: Prune old releases.
+	// Step 15: Prune old releases.
 	pruned, err := pruneReleases(cfg.Client, cfg.RootDir, cfg.AppName, app)
 	if err != nil {
 		fmt.Printf("  Warning: prune failed: %v\n", err)

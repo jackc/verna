@@ -186,6 +186,53 @@ func TestExecStartValueEscaping(t *testing.T) {
 	}
 }
 
+func TestTemplateUnitHash(t *testing.T) {
+	cfg := UnitConfig{
+		AppName:  "myapp",
+		User:     "myapp",
+		Group:    "myapp",
+		RootDir:  "/var/lib/verna",
+		ExecPath: "bin/myapp",
+	}
+
+	hash, err := TemplateUnitHash(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(hash, "sha256:") {
+		t.Errorf("expected hash to have sha256: prefix, got %q", hash)
+	}
+
+	// Deterministic: same config renders to the same hash.
+	again, err := TemplateUnitHash(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if again != hash {
+		t.Errorf("hash not deterministic: %q vs %q", hash, again)
+	}
+
+	// Matches hashing the rendered content directly.
+	unit, err := GenerateTemplateUnit(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if UnitContentHash(unit) != hash {
+		t.Error("TemplateUnitHash disagrees with UnitContentHash(GenerateTemplateUnit(...))")
+	}
+
+	// Any config change that alters the rendered unit changes the hash.
+	changed := cfg
+	changed.ExecArgs = []string{"--verbose"}
+	changedHash, err := TemplateUnitHash(changed)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if changedHash == hash {
+		t.Error("expected different hash after ExecArgs change")
+	}
+}
+
 func TestValidateExecPath(t *testing.T) {
 	valid := []string{"bin/myapp", "server", "a/b/c", "bin/my app", "bin/app..v2"}
 	for _, p := range valid {

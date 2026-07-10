@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/jackc/verna/internal/caddy"
@@ -133,7 +132,7 @@ func newConfigSetCmd() *cobra.Command {
 			var healthCheckErr error
 			if needSystemdUpdate {
 				fmt.Println("Regenerating systemd unit...")
-				unitContent, err := systemd.GenerateTemplateUnit(systemd.UnitConfig{
+				unitHash, err := systemd.InstallTemplateUnit(client, systemd.UnitConfig{
 					AppName:  appName,
 					User:     app.User,
 					Group:    app.Group,
@@ -142,22 +141,9 @@ func newConfigSetCmd() *cobra.Command {
 					ExecArgs: app.ExecArgs,
 				})
 				if err != nil {
-					return fmt.Errorf("generating systemd unit: %w", err)
-				}
-
-				unitFileName := fmt.Sprintf("%s@.service", appName)
-				if err := systemd.VerifyUnit(client, unitFileName, unitContent); err != nil {
 					return err
 				}
-
-				unitPath := "/etc/systemd/system/" + unitFileName
-				if err := client.Upload(strings.NewReader(unitContent), unitPath); err != nil {
-					return fmt.Errorf("writing systemd unit: %w", err)
-				}
-
-				if _, err := client.Run("systemctl daemon-reload"); err != nil {
-					return fmt.Errorf("reloading systemd: %w", err)
-				}
+				app.UnitContentHash = unitHash
 
 				// Restart active slot if deployed. This is the one restart with no
 				// blue/green protection, so health-check it and report loudly.

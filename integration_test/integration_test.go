@@ -517,6 +517,58 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	// UnitReconciliation — the unit file is derived state, reconciled on
+	// deploy. Simulate an app installed by an older verna: no stored unit hash
+	// in verna.json and an outdated unit file on disk. Status must flag it,
+	// and the next deploy must rewrite the unit and stamp the hash.
+	t.Run("UnitReconciliation", func(t *testing.T) {
+		// Drop the stored hash (the pre-upgrade case) and replace the unit
+		// with an old-style one. The unit_content_hash line precedes
+		// active_slot in the JSON, so deleting it leaves valid JSON.
+		runOnServer(t, fmt.Sprintf(`sed -i '/unit_content_hash/d' %s/verna.json`, vernaRootDir))
+		runOnServer(t, fmt.Sprintf(
+			`printf '[Unit]\nDescription=old-template (%%%%i)\n\n[Service]\nExecStart=/bin/true\n' > /etc/systemd/system/%s@.service`,
+			testAppName,
+		))
+
+		out := runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "out of date") {
+			t.Fatalf("status did not flag out-of-date unit: %s", out)
+		}
+
+		out = runVernaOK(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath,
+			testAppTarball,
+		)
+		if !strings.Contains(out, "Updating systemd unit") {
+			t.Fatalf("deploy did not reconcile the unit: %s", out)
+		}
+		if !strings.Contains(out, "Deploy complete") {
+			t.Fatalf("deploy did not complete: %s", out)
+		}
+
+		unit := runOnServer(t, fmt.Sprintf("cat /etc/systemd/system/%s@.service", testAppName))
+		if strings.Contains(unit, "old-template") {
+			t.Fatalf("old unit still on disk:\n%s", unit)
+		}
+		if !strings.Contains(unit, "CapabilityBoundingSet=") {
+			t.Fatalf("reconciled unit missing hardened template directives:\n%s", unit)
+		}
+
+		stateJSON := runOnServer(t, fmt.Sprintf("cat %s/verna.json", vernaRootDir))
+		if !strings.Contains(stateJSON, "unit_content_hash") {
+			t.Fatalf("unit_content_hash not stamped in verna.json:\n%s", stateJSON)
+		}
+
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "out of date") {
+			t.Fatalf("status still flags unit after reconciliation: %s", out)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
 	// ConfigSetBadExecPath — `config set --exec-path` restarts the active slot
 	// with no blue/green protection; a bad value must be reported loudly as a
 	// failed health check, and a corrected value must bring the app back.

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/jackc/verna/internal/server"
+	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
 )
 
@@ -37,6 +38,22 @@ func newStatusCmd() *cobra.Command {
 
 			fmt.Printf("App:        %s\n", appName)
 			fmt.Printf("Domains:    %s\n", strings.Join(app.Domains, ", "))
+
+			// The systemd unit is derived state, reconciled on deploy. Flag an
+			// app whose stored unit hash doesn't match what this verna version
+			// would render (template changed, or the app predates hash
+			// stamping).
+			renderedHash, err := systemd.TemplateUnitHash(systemd.UnitConfig{
+				AppName:  appName,
+				User:     app.User,
+				Group:    app.Group,
+				RootDir:  defaultRootDir,
+				ExecPath: app.ExecPath,
+				ExecArgs: app.ExecArgs,
+			})
+			if err == nil && renderedHash != app.UnitContentHash {
+				fmt.Println("Unit:       out of date — will update on next deploy")
+			}
 
 			if app.ActiveSlot == "" {
 				fmt.Println("\nNo deployment yet.")

@@ -22,18 +22,19 @@ type ServerState struct {
 }
 
 type AppState struct {
-	Domains                []string            `json:"domains"`
-	ExecPath               string              `json:"exec_path"`
-	HealthCheckPath        string              `json:"health_check_path"`
-	HealthCheckTimeout     int                 `json:"health_check_timeout"`
-	ReleaseRetention       int                 `json:"release_retention"`
-	User                   string              `json:"user"`
-	Group                  string              `json:"group"`
-	ExecArgs               []string             `json:"exec_args,omitempty"`
-	CaddyServer            string              `json:"caddy_server"`
-	Env                    map[string]string    `json:"env,omitempty"`
-	ActiveSlot             string              `json:"active_slot"`
-	Slots                  map[string]SlotState `json:"slots"`
+	Domains            []string             `json:"domains"`
+	ExecPath           string               `json:"exec_path"`
+	HealthCheckPath    string               `json:"health_check_path"`
+	HealthCheckTimeout int                  `json:"health_check_timeout"`
+	ReleaseRetention   int                  `json:"release_retention"`
+	User               string               `json:"user"`
+	Group              string               `json:"group"`
+	ExecArgs           []string             `json:"exec_args,omitempty"`
+	CaddyServer        string               `json:"caddy_server"`
+	Env                map[string]string    `json:"env,omitempty"`
+	UnitContentHash    string               `json:"unit_content_hash,omitempty"`
+	ActiveSlot         string               `json:"active_slot"`
+	Slots              map[string]SlotState `json:"slots"`
 }
 
 type SlotState struct {
