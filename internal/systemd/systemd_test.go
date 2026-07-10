@@ -7,10 +7,10 @@ import (
 
 func TestGenerateTemplateUnit(t *testing.T) {
 	cfg := UnitConfig{
-		AppName:    "myapp",
-		User:       "myapp",
-		Group:      "myapp",
-		RootDir:    "/var/lib/verna",
+		AppName:  "myapp",
+		User:     "myapp",
+		Group:    "myapp",
+		RootDir:  "/var/lib/verna",
 		ExecPath: "bin/myapp",
 	}
 
@@ -24,13 +24,26 @@ func TestGenerateTemplateUnit(t *testing.T) {
 		expected string
 	}{
 		{"description", "Description=myapp (%i)"},
+		{"start limit", "StartLimitIntervalSec=0"},
+		{"service type", "Type=exec"},
 		{"user", "User=myapp"},
 		{"group", "Group=myapp"},
 		{"working dir", "WorkingDirectory=/var/lib/verna/apps/myapp/slots/%i"},
-		{"env file", "EnvironmentFile=-/var/lib/verna/apps/myapp/slots/%i/.verna/env/runtime.env"},
+		{"env file", "EnvironmentFile=/var/lib/verna/apps/myapp/slots/%i/.verna/env/runtime.env"},
 		{"exec start", "ExecStart=/var/lib/verna/apps/myapp/slots/%i/bin/myapp"},
 		{"verna app env", "Environment=VERNA_APP=myapp"},
 		{"verna slot env", "Environment=VERNA_SLOT=%i"},
+		{"stop timeout", "TimeoutStopSec=30"},
+		{"syslog identifier", "SyslogIdentifier=myapp-%i"},
+		{"nofile limit", "LimitNOFILE=65536"},
+		{"tasks max", "TasksMax=4096"},
+		{"private devices", "PrivateDevices=yes"},
+		{"protect proc", "ProtectProc=invisible"},
+		{"address families", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX"},
+		{"capability bounding set", "CapabilityBoundingSet=\n"},
+		{"syscall filter", "SystemCallFilter=@system-service"},
+		{"syscall error number", "SystemCallErrorNumber=EPERM"},
+		{"umask", "UMask=0077"},
 		{"read write paths", "ReadWritePaths=/var/lib/verna/apps/myapp/shared"},
 	}
 
@@ -39,16 +52,22 @@ func TestGenerateTemplateUnit(t *testing.T) {
 			t.Errorf("%s: expected unit to contain %q", c.name, c.expected)
 		}
 	}
+
+	// The environment file is written before the unit starts; a missing file
+	// must fail the start rather than run the app without PORT.
+	if strings.Contains(unit, "EnvironmentFile=-") {
+		t.Error("EnvironmentFile must not use the optional '-' prefix")
+	}
 }
 
 func TestGenerateTemplateUnitWithExecArgs(t *testing.T) {
 	cfg := UnitConfig{
-		AppName:    "myapp",
-		User:       "myapp",
-		Group:      "myapp",
-		RootDir:    "/var/lib/verna",
+		AppName:  "myapp",
+		User:     "myapp",
+		Group:    "myapp",
+		RootDir:  "/var/lib/verna",
 		ExecPath: "bin/myapp",
-		ExecArgs:   []string{"--config", "/etc/myapp.toml"},
+		ExecArgs: []string{"--config", "/etc/myapp.toml"},
 	}
 
 	unit, err := GenerateTemplateUnit(cfg)
@@ -64,10 +83,10 @@ func TestGenerateTemplateUnitWithExecArgs(t *testing.T) {
 
 func TestGenerateTemplateUnitWithHyphenatedName(t *testing.T) {
 	cfg := UnitConfig{
-		AppName:    "my-app",
-		User:       "my-app",
-		Group:      "my-app",
-		RootDir:    "/var/lib/verna",
+		AppName:  "my-app",
+		User:     "my-app",
+		Group:    "my-app",
+		RootDir:  "/var/lib/verna",
 		ExecPath: "bin/my-app",
 	}
 
@@ -86,10 +105,10 @@ func TestGenerateTemplateUnitWithHyphenatedName(t *testing.T) {
 
 func TestGenerateTemplateUnitCustomExecPath(t *testing.T) {
 	cfg := UnitConfig{
-		AppName:    "myapp",
-		User:       "myapp",
-		Group:      "myapp",
-		RootDir:    "/var/lib/verna",
+		AppName:  "myapp",
+		User:     "myapp",
+		Group:    "myapp",
+		RootDir:  "/var/lib/verna",
 		ExecPath: "server/myapp",
 	}
 

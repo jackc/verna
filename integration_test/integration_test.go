@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -165,7 +166,9 @@ func sshConnect() (*ssh.Client, error) {
 
 func buildBinary(pkg, outputPath, goos, goarch string) error {
 	cmd := exec.Command("go", "build", "-o", outputPath, pkg)
-	cmd.Dir = "/workspaces/verna-a"
+	// go test runs with the package directory as working directory; the module
+	// root is one level up.
+	cmd.Dir = ".."
 	cmd.Env = os.Environ()
 	if goos != "" {
 		cmd.Env = append(cmd.Env, "GOOS="+goos)
@@ -423,6 +426,27 @@ func TestFullLifecycle(t *testing.T) {
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
 		if !strings.Contains(healthOut, "ok") {
 			t.Fatalf("app not reachable through Caddy: %s", healthOut)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// SystemdSecurityScore — the deployed unit runs under the hardened sandbox
+	// (the deploy's health check proves the app starts under it); assert that
+	// systemd-analyze agrees the sandbox is meaningfully strict.
+	t.Run("SystemdSecurityScore", func(t *testing.T) {
+		out := runOnServer(t, fmt.Sprintf("systemd-analyze security --no-pager %s@blue.service", testAppName))
+		m := regexp.MustCompile(`Overall exposure level for [^:]+: ([0-9.]+)`).FindStringSubmatch(out)
+		if m == nil {
+			t.Fatalf("could not find overall exposure level in systemd-analyze output:\n%s", out)
+		}
+		score, err := strconv.ParseFloat(m[1], 64)
+		if err != nil {
+			t.Fatalf("could not parse exposure level %q: %v", m[1], err)
+		}
+		if score >= 3.0 {
+			t.Fatalf("exposure level %.1f is not < 3.0 (\"OK\"); sandbox regressed?\n%s", score, out)
 		}
 	})
 	if t.Failed() {

@@ -126,29 +126,58 @@ Templated unit file per app: `myapp@.service`
 [Unit]
 Description=myapp (%i)
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=exec
 User=myapp
 Group=myapp
 WorkingDirectory=/var/lib/verna/apps/myapp/slots/%i
-EnvironmentFile=-/var/lib/verna/apps/myapp/slots/%i/env/runtime.env
+EnvironmentFile=/var/lib/verna/apps/myapp/slots/%i/.verna/env/runtime.env
 ExecStart=/var/lib/verna/apps/myapp/slots/%i/bin/myapp
 Environment=VERNA_APP=myapp
 Environment=VERNA_SLOT=%i
 Restart=always
 RestartSec=2
-StandardOutput=journal
-StandardError=journal
+TimeoutStopSec=30
+SyslogIdentifier=myapp-%i
+
+# Resources
+LimitNOFILE=65536
+TasksMax=4096
+
+# Sandboxing
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+UMask=0077
 ReadWritePaths=/var/lib/verna/apps/myapp/shared
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+See PLAN-systemd.md Phase 1 for the rationale behind the hardening and
+robustness settings.
 
 - **Fixed ports per slot:** blue always on e.g. `127.0.0.1:18001`, green on `127.0.0.1:18002`
 - Instance names: `myapp@blue.service`, `myapp@green.service`
@@ -279,6 +308,9 @@ verna/
 
 ## Implementation plan
 
+> Follow-on work: systemd hardening, drop-ins, timers, readiness notification,
+> and deploy hooks are planned separately in [PLAN-systemd.md](PLAN-systemd.md).
+
 ### Phase 1: Project scaffolding ✓
 - Initialize Go module: `go mod init github.com/jackc/verna`
 - Add cobra dependency: `github.com/spf13/cobra`
@@ -350,7 +382,7 @@ Pure logic that can be tested in isolation:
 
 - **Server state serialization** — round-trip `Marshal`/`Parse`, verify empty state, verify per-app state updates don't clobber other apps, verify defaults (health check path `/health`, retention 5)
 - **Release ID generation** — verify timestamp format, verify content hash suffix, verify same file produces same hash, verify different files produce different hashes
-- **Systemd unit generation** — render a unit for a known config, verify `User=`, `Group=`, `ExecStart=` (uses configured `exec_path`), `WorkingDirectory=`, `ReadWritePaths=` contain correct paths; verify `EnvironmentFile=-` uses the `-` prefix (optional file)
+- **Systemd unit generation** — render a unit for a known config, verify `User=`, `Group=`, `ExecStart=` (uses configured `exec_path`), `WorkingDirectory=`, `ReadWritePaths=` contain correct paths; verify `EnvironmentFile=` does *not* use the `-` prefix (verna always writes `runtime.env` before starting a unit — a missing file must fail loudly); verify the hardening directives are present (`Type=exec`, `CapabilityBoundingSet=`, `SystemCallFilter=@system-service`, ...)
 - **Slot env generation** — verify `PORT=<port>` appears, verify additional env vars from config are included
 - **Release naming** — verify timestamp format `YYYYMMDDTHHMMSSZ`, verify SHA-256 hash suffix is 12 hex chars
 
