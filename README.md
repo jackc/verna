@@ -18,11 +18,12 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 4. Validate the executable exists and is executable
 5. Update the slot's symlink to the new release
 6. Update the app's systemd unit if this verna version generates it differently (e.g. after a verna upgrade)
-7. Restart the slot's systemd unit
-8. Health check the new instance
-9. Switch Caddy's upstream to the new slot
-10. Stop the old slot
-11. Prune old releases beyond retention limit
+7. Run the app's setup script if its content changed since its last successful run
+8. Restart the slot's systemd unit
+9. Health check the new instance
+10. Switch Caddy's upstream to the new slot
+11. Stop the old slot
+12. Prune old releases beyond retention limit
 
 If the health check fails, the old slot stays live — nothing changes. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
 
@@ -161,6 +162,25 @@ verna --ssh-host myserver app --app myapp config set --systemd-dropin-path dropi
 The file is read locally, verified together with the base unit via `systemd-analyze verify` (an invalid drop-in is rejected before it reaches the server's `/etc/systemd/system`), written to `/etc/systemd/system/<app>@.service.d/50-verna-user.conf` where it applies to both slots, and stored in `verna.json`. `verna app status` warns if the file on disk drifts from `verna.json` (e.g. manual edits); reapply with `config set --systemd-dropin-path` to resolve. Setting the path to an empty string (`--systemd-dropin-path ""`) removes the drop-in directory, and `app delete` cleans it up as well.
 
 Anything the base unit sets can be overridden — add `WatchdogSec=`, extra `ReadWritePaths=`, relax `RestrictAddressFamilies=`, or clear a list setting with an empty assignment (e.g. `SystemCallFilter=` on a line by itself). Note that a drop-in applies to both slots as soon as the active slot restarts, so unlike a deploy it is not blue/green-gated — the post-restart health check is the safety net.
+
+#### Setup script (host provisioning)
+
+Some apps need host-level dependencies the artifact cannot carry — shared libraries from apt for headless Chromium, ImageMagick, ffmpeg, fonts, etc. The setup script is verna's sanctioned, tracked way to provision the host per app. It runs *as root on the host*, outside the app's sandbox — distinct from anything running from a release as the app user.
+
+```sh
+# setup.sh — e.g. install image processing dependencies:
+cat > setup.sh <<'EOF'
+#!/bin/sh
+set -e
+apt-get install -y --no-install-recommends imagemagick
+EOF
+
+verna --ssh-host myserver app --app myapp config set --setup-script-path setup.sh
+```
+
+The script is read locally and stored in `verna.json`. Setting it runs it immediately: it is uploaded to a temp file, made executable, and executed as root (the shebang picks the interpreter) with `VERNA_APP` and `VERNA_APP_DIR` (`/var/lib/verna/apps/<app>`) in the environment, output streaming to your terminal. On success the script's content hash is stamped as run; each deploy re-runs the script whenever the stored content no longer matches the stamped hash (the script changed, or a previous run failed), *before* the new slot is started — a failing script aborts the deploy while the old slot is still serving. `verna app status` shows a pending script, and `verna app setup run` executes it immediately regardless of hash state (useful for re-provisioning after manual host changes). Setting the path to an empty string (`--setup-script-path ""`) removes the script.
+
+The script must be **idempotent** — it re-runs on every content change and on `setup run`. For pinned tool installs, version-keyed paths work well (e.g. install to `$VERNA_APP_DIR/deps/<tool>-<version>/` and point an `app env set` variable at it): since each slot's environment file is written at deploy time, the previous slot keeps its old value across deploy and rollback. Two caveats: rollback does *not* re-run earlier script versions, and `app delete` does not undo provisioning (installed packages and files outside the app directory persist).
 
 ### Manage environment variables
 

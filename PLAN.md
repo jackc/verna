@@ -224,6 +224,8 @@ Release IDs are generated from deploy timestamp + SHA-256 hash prefix of the tar
 6. Write slot env file (PORT, app env vars)
 6a. Reconcile systemd unit (rewrite + verify + daemon-reload if the current
     template renders differently from the stored unit_content_hash)
+6b. Run the app setup script if it changed since its last successful run
+    (Phase 9; non-zero exit aborts the deploy)
 7. Start/restart inactive slot's systemd unit
 8. Health check: GET http://127.0.0.1:<slot-port>/health
 9. On success: PATCH Caddy upstream to new slot's port
@@ -259,6 +261,7 @@ Built with **cobra** (`github.com/spf13/cobra`).
 | `verna app env set KEY=VAL` | Set env vars, restart active slot |
 | `verna app env unset KEY` | Remove env vars, restart active slot |
 | `verna app deploy <tarball>` | Upload pre-built tarball, activate on inactive slot |
+| `verna app setup run` | Run the app's setup script (host provisioning) immediately |
 | `verna app delete` | Stop services, remove systemd unit, Caddy route, app directory, state entry |
 | `verna status <app>` | Show active slot, current release, health |
 | `verna rollback <app>` | Switch traffic back to the previous slot |
@@ -373,6 +376,64 @@ verna/
 - `rollback` — restart previous slot, health check, switch Caddy
 - `logs` — proxy `journalctl` over SSH
 - `prune` — remove old releases beyond retention
+
+### Phase 9: App setup script (host provisioning hook) ✓
+
+**Motivation:** some apps need host-level dependencies the artifact cannot
+carry — the driving case is headless Chromium (≈30 apt shared-library
+packages plus a pinned `chrome-headless-shell` build), but the same applies to
+ImageMagick, ffmpeg, fonts, etc. Shared system libraries can only come from
+apt, so verna needs a sanctioned, tracked way to provision the host per app.
+This is a generic mechanism; a documented Chromium recipe (and any sandbox
+adjustments it needs) is separate follow-on work, deliberately not planned
+here.
+
+Distinct from the **deploy hook** (PLAN-systemd.md Phase 8): the deploy hook
+runs an executable *from the new release*, as the app user, under the app's
+sandbox, on every deploy (migrations). The setup script runs *as root on the
+host*, outside the sandbox, and only when its content has changed (system
+packages, tool installs).
+
+Mechanism (mirrors the systemd drop-in pattern):
+
+- [x] `app config set --setup-script-path <local-file>` reads the script
+      locally (same pattern as `--systemd-dropin-path`); empty string removes
+      it. Content stored per-app in `verna.json` (`setup_script`).
+- [x] Execution: upload to a temp file, `chmod +x`, execute as root (shebang
+      respected), stream output to the user. Environment: `VERNA_APP` and
+      `VERNA_APP_DIR` (`/var/lib/verna/apps/<app>`). Non-zero exit fails the
+      operation.
+- [x] Run tracking: `setup_script_run_hash` (sha256 of content) is stamped in
+      `verna.json` only after a successful run. `config set` runs the script
+      immediately; on failure the setting is still saved (consistent with
+      other `config set` failures) with a loud error, and the missing stamp
+      means the next deploy retries.
+- [x] Deploy reconciliation: deploy step 6b runs the script whenever
+      `sha256(setup_script) != setup_script_run_hash`, before the target
+      slot's restart — a failing script aborts the deploy while the old slot
+      is still serving. Reconciliation is idempotent and self-healing, same
+      philosophy as unit reconciliation (PLAN-systemd.md Phase 2.5).
+- [x] `verna app setup run` — run the script immediately regardless of hash
+      state (re-stamps on success). For re-provisioning after manual host
+      changes.
+- [x] `verna status` flags a pending script (stored hash ≠ run hash):
+      "setup script changed — will run on next deploy".
+- [x] `app config list` / `get` expose it (`setup-script` key; `get` prints
+      the stored content).
+- [x] Script contract (document): must be idempotent — it re-runs on every
+      content change and on manual `setup run`. Version-keyed installs
+      recommended (e.g. `apps/<app>/deps/<tool>-<version>/` plus a
+      `verna app env set` var pointing at the path): since `runtime.env` is
+      written per-slot at deploy time, the previous slot keeps its old
+      version across deploy and rollback. Rollback does *not* re-run earlier
+      script versions.
+- [x] `app delete` does not undo provisioning (installed packages and files
+      outside the app directory persist) — document.
+- [x] Tests — unit: state round-trip of the new fields. Integration:
+      marker-file script runs on deploy; unchanged script does not re-run on
+      the next deploy; changed script re-runs; failing script aborts the
+      deploy with the old slot still live and healthy; `setup run` executes
+      manually; `status` shows the pending flag until a successful run.
 
 ---
 

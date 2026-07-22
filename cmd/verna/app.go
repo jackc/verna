@@ -288,7 +288,7 @@ func newAppDeleteCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "delete",
 		Short: "Delete an application from the server",
-		Long:  "Stops services, removes systemd unit, Caddy route, app directory, and state entry. Does not remove the OS user.",
+		Long:  "Stops services, removes systemd unit, Caddy route, app directory, and state entry. Does not remove the OS user, and does not undo host provisioning performed by the app's setup script.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -318,6 +318,9 @@ func newAppDeleteCmd() *cobra.Command {
 				fmt.Printf("  - Remove Caddy route\n")
 				fmt.Printf("  - Delete app directory (%s/apps/%s/)\n", defaultRootDir, appName)
 				fmt.Printf("  - Remove app from verna.json\n")
+				if state.Apps[appName].SetupScript != "" {
+					fmt.Printf("\nNote: host provisioning done by the app's setup script (installed\npackages, files outside the app directory) is not undone.\n")
+				}
 				fmt.Print("\nAre you sure? [y/N] ")
 
 				reader := bufio.NewReader(os.Stdin)

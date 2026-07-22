@@ -27,6 +27,8 @@ func TestMarshalParseRoundTrip(t *testing.T) {
 		User:               "testapp",
 		Group:              "testapp",
 		Env:                map[string]string{"KEY": "value"},
+		SetupScript:        "#!/bin/sh\necho hi\n",
+		SetupScriptRunHash: "sha256:abc123",
 		ActiveSlot:         "blue",
 		Slots: map[string]SlotState{
 			"blue": {
@@ -67,6 +69,12 @@ func TestMarshalParseRoundTrip(t *testing.T) {
 	}
 	if app.Env["KEY"] != "value" {
 		t.Errorf("Env[KEY]: expected value, got %s", app.Env["KEY"])
+	}
+	if app.SetupScript != "#!/bin/sh\necho hi\n" {
+		t.Errorf("SetupScript not preserved: %q", app.SetupScript)
+	}
+	if app.SetupScriptRunHash != "sha256:abc123" {
+		t.Errorf("SetupScriptRunHash not preserved: %q", app.SetupScriptRunHash)
 	}
 
 	blue := app.Slots["blue"]

@@ -36,6 +36,8 @@ type AppState struct {
 	Env                map[string]string    `json:"env,omitempty"`
 	SystemdDropIn      string               `json:"systemd_dropin,omitempty"`
 	UnitContentHash    string               `json:"unit_content_hash,omitempty"`
+	SetupScript        string               `json:"setup_script,omitempty"`
+	SetupScriptRunHash string               `json:"setup_script_run_hash,omitempty"`
 	ActiveSlot         string               `json:"active_slot"`
 	Slots              map[string]SlotState `json:"slots"`
 }

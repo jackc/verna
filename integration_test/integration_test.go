@@ -290,6 +290,9 @@ func cleanupServer() {
 	client.Run(fmt.Sprintf("rm -rf %s/apps/%s", vernaRootDir, testAppName))
 	client.Run(fmt.Sprintf("userdel %s 2>/dev/null", testAppName))
 
+	// Remove marker files written by the SetupScript test.
+	client.Run("rm -f /tmp/verna-itest-setup-count /tmp/verna-itest-setup-env")
+
 	// Remove entire verna directory to return to virgin state.
 	client.Run(fmt.Sprintf("rm -rf %s", vernaRootDir))
 }
@@ -744,6 +747,177 @@ func TestFullLifecycle(t *testing.T) {
 		runVernaOK(t, "app", "--app", testAppName, "config", "set",
 			"--systemd-dropin-path", goodPath,
 		)
+	})
+	if t.Failed() {
+		return
+	}
+
+	// SetupScript — `config set --setup-script-path` stores a host provisioning
+	// script that runs as root immediately on set, re-runs on deploy whenever
+	// its content differs from the last successfully-run hash, and never
+	// re-runs while unchanged. A failing script aborts the deploy while the
+	// old slot is still serving; `setup run` executes it manually.
+	t.Run("SetupScript", func(t *testing.T) {
+		countFile := "/tmp/verna-itest-setup-count"
+		envFile := "/tmp/verna-itest-setup-env"
+		runOnServer(t, fmt.Sprintf("rm -f %s %s", countFile, envFile))
+
+		countRuns := func() int {
+			t.Helper()
+			out := runOnServer(t, fmt.Sprintf("cat %s 2>/dev/null | wc -l", countFile))
+			n, err := strconv.Atoi(strings.TrimSpace(out))
+			if err != nil {
+				t.Fatalf("could not parse run count %q: %v", out, err)
+			}
+			return n
+		}
+		checkHealthy := func(context string) {
+			t.Helper()
+			out := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
+			if !strings.Contains(out, "ok") {
+				t.Fatalf("app not reachable through Caddy %s: %s", context, out)
+			}
+		}
+
+		goodScript := fmt.Sprintf("#!/bin/sh\necho run >> %s\necho \"$VERNA_APP $VERNA_APP_DIR\" > %s\n", countFile, envFile)
+		goodPath := filepath.Join(tmpDir, "setup.sh")
+		if err := os.WriteFile(goodPath, []byte(goodScript), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Setting the script runs it immediately as root with VERNA_APP and
+		// VERNA_APP_DIR set.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--setup-script-path", goodPath,
+		)
+		if n := countRuns(); n != 1 {
+			t.Fatalf("expected 1 run after config set, got %d", n)
+		}
+		envOut := strings.TrimSpace(runOnServer(t, "cat "+envFile))
+		wantEnv := fmt.Sprintf("%s %s/apps/%s", testAppName, vernaRootDir, testAppName)
+		if envOut != wantEnv {
+			t.Fatalf("script environment: expected %q, got %q", wantEnv, envOut)
+		}
+
+		// The content round-trips through config get/list.
+		out := runVernaOK(t, "app", "--app", testAppName, "config", "get", "setup-script")
+		if out != goodScript {
+			t.Fatalf("setup-script not saved: %q", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "list")
+		if !strings.Contains(out, "setup-script") || !strings.Contains(out, "config get setup-script") {
+			t.Fatalf("setup-script not flagged as set in config list: %s", out)
+		}
+
+		// Successfully run and unchanged: status is clean and a deploy does
+		// not re-run the script.
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "setup script changed") {
+			t.Fatalf("status flags a freshly-run script as pending: %s", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath,
+			testAppTarball,
+		)
+		if strings.Contains(out, "Running setup script") {
+			t.Fatalf("deploy re-ran an unchanged script: %s", out)
+		}
+		if n := countRuns(); n != 1 {
+			t.Fatalf("expected 1 run after no-op deploy, got %d", n)
+		}
+
+		// Simulate a pending script (stored hash ≠ run hash — the app was
+		// stamped by an older run, or a prior run failed): drop the stamp from
+		// verna.json. Status must flag it and the next deploy must run and
+		// re-stamp it.
+		runOnServer(t, fmt.Sprintf(`sed -i '/setup_script_run_hash/d' %s/verna.json`, vernaRootDir))
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "will run on next deploy") {
+			t.Fatalf("status did not flag pending setup script: %s", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath,
+			testAppTarball,
+		)
+		if !strings.Contains(out, "Running setup script") {
+			t.Fatalf("deploy did not run the pending script: %s", out)
+		}
+		if !strings.Contains(out, "Deploy complete") {
+			t.Fatalf("deploy did not complete: %s", out)
+		}
+		if n := countRuns(); n != 2 {
+			t.Fatalf("expected 2 runs after pending deploy, got %d", n)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "will run on next deploy") {
+			t.Fatalf("status still flags pending script after deploy re-stamped it: %s", out)
+		}
+
+		// A failing script: config set reports it loudly but still saves the
+		// setting, status shows it pending, and a deploy aborts while the old
+		// slot keeps serving.
+		badPath := filepath.Join(tmpDir, "setup-bad.sh")
+		if err := os.WriteFile(badPath, []byte("#!/bin/sh\necho provisioning broke >&2\nexit 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "config", "set",
+			"--setup-script-path", badPath,
+		)
+		if !strings.Contains(stderr, "setup script failed") {
+			t.Fatalf("expected loud setup script failure, got: %s", stderr)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "get", "setup-script")
+		if !strings.Contains(out, "exit 1") {
+			t.Fatalf("failing script not saved: %q", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "will run on next deploy") {
+			t.Fatalf("status did not flag failed (unstamped) script as pending: %s", out)
+		}
+		_, stderr = runVernaFail(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath,
+			testAppTarball,
+		)
+		if !strings.Contains(stderr, "setup script failed, deploy aborted") {
+			t.Fatalf("expected deploy abort on failing script, got: %s", stderr)
+		}
+		checkHealthy("after aborted deploy")
+
+		// `setup run` propagates the failure too.
+		runVernaFail(t, "app", "--app", testAppName, "setup", "run")
+
+		// Restoring a good (changed) script runs it immediately again, and
+		// `setup run` executes it manually regardless of the hash state.
+		if err := os.WriteFile(goodPath, []byte(goodScript+"# v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--setup-script-path", goodPath,
+		)
+		if n := countRuns(); n != 3 {
+			t.Fatalf("expected 3 runs after restoring script, got %d", n)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "setup", "run")
+		if !strings.Contains(out, "Setup script succeeded") {
+			t.Fatalf("setup run did not succeed: %s", out)
+		}
+		if n := countRuns(); n != 4 {
+			t.Fatalf("expected 4 runs after manual setup run, got %d", n)
+		}
+
+		// Clearing removes the script and the pending flag.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--setup-script-path", "",
+		)
+		out = runVernaOK(t, "app", "--app", testAppName, "config", "get", "setup-script")
+		if strings.TrimSpace(out) != "" {
+			t.Fatalf("setup-script not cleared: %q", out)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if strings.Contains(out, "setup script") {
+			t.Fatalf("status mentions setup script after clearing: %s", out)
+		}
+		checkHealthy("after setup script changes")
 	})
 	if t.Failed() {
 		return

@@ -65,6 +65,12 @@ func newStatusCmd() *cobra.Command {
 				fmt.Println("Drop-in:    out of sync with verna.json — reapply with `verna app config set --systemd-dropin-path`")
 			}
 
+			// The setup script is stamped with a run hash only after a
+			// successful run; a stored script whose hash differs is pending.
+			if app.SetupScriptPending() {
+				fmt.Println("Setup:      setup script changed — will run on next deploy")
+			}
+
 			if app.ActiveSlot == "" {
 				fmt.Println("\nNo deployment yet.")
 				return nil

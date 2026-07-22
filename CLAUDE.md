@@ -40,15 +40,18 @@ Verna-managed files within a release/slot directory are stored under a `.verna/`
 - `.verna/caddy-handle-template.json` — the Caddy handle template used for this deployment
 
 ### Deploy state machine
-The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, reconcile the systemd unit, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). If anything fails before the Caddy switch, the old slot stays live.
+The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, reconcile the systemd unit, run the app setup script if pending, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). If anything fails before the Caddy switch, the old slot stays live.
 
 ### Systemd unit as derived state
 The per-app template unit (`<app>@.service`) is generated from the current verna template + app config. `verna.json` stores a `unit_content_hash` per app; every deploy re-renders the unit and, on hash mismatch (template changed in a newer verna, or the app predates stamping), rewrites it (verify + daemon-reload) right before restarting the target slot — so template upgrades are health-check-gated like release upgrades. `systemd.InstallTemplateUnit` is the shared generate/verify/install/reload path used by `app init`, `app config set`, and deploy; `verna status` flags apps whose unit is out of date.
 
 Users extend/override the unit via a drop-in (`app config set --systemd-dropin-path <local-file>`), written to `/etc/systemd/system/<app>@.service.d/50-verna-user.conf` and stored per-app in `verna.json` (`systemd_dropin`); `verna status` flags drift between state and disk, and `--systemd-dropin-path ""` removes it. Verification always covers base unit + drop-in together, in a temp dir before anything reaches `/etc/systemd/system`. Note: `systemd-analyze verify` exits zero for drop-in parse errors and bad directive values, so `systemd.VerifyUnit` additionally fails on any diagnostic referencing the files under verification.
 
+### App setup script (host provisioning)
+`app config set --setup-script-path <local-file>` stores a per-app host provisioning script in `verna.json` (`setup_script`) for dependencies the artifact can't carry (apt packages, tool installs); `""` removes it. It runs as root on the host (uploaded to a temp file, shebang respected, `VERNA_APP`/`VERNA_APP_DIR` in the environment, output streamed) — immediately on `config set`, and on deploy whenever `sha256(setup_script)` differs from the stamped `setup_script_run_hash` (stamped only after a successful run, so a failed run retries on the next deploy). The deploy runs it before the target slot's restart, so a failing script aborts while the old slot is still serving. `verna app setup run` executes it regardless of hash state; `verna status` flags a pending script. Scripts must be idempotent; `app delete` does not undo provisioning. Core logic in `internal/server/setup_script.go`.
+
 ### CLI
-Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app config {list,set}`, `app env {list,get,set,unset}`, `deploy`, `status`, `rollback`, `logs`, `prune`.
+Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 
 ## Key Design Constraints
 

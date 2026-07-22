@@ -66,6 +66,10 @@ func main() {
 	envCmd.AddCommand(newEnvUnsetCmd())
 	appCmd.AddCommand(envCmd)
 
+	setupCmd := newSetupCmd()
+	setupCmd.AddCommand(newSetupRunCmd())
+	appCmd.AddCommand(setupCmd)
+
 	appCmd.AddCommand(newDeployCmd())
 	appCmd.AddCommand(newStatusCmd())
 	appCmd.AddCommand(newRollbackCmd())

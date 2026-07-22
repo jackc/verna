@@ -23,12 +23,13 @@ func newConfigSetCmd() *cobra.Command {
 		memoryMax          string
 		cpuQuota           string
 		systemdDropInPath  string
+		setupScriptPath    string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -42,8 +43,8 @@ func newConfigSetCmd() *cobra.Command {
 				!flags.Changed("health-check-path") &&
 				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
 				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") &&
-				!flags.Changed("systemd-dropin-path") {
-				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path)")
+				!flags.Changed("systemd-dropin-path") && !flags.Changed("setup-script-path") {
+				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, --systemd-dropin-path, or --setup-script-path)")
 			}
 
 			if flags.Changed("exec-path") {
@@ -72,6 +73,16 @@ func newConfigSetCmd() *cobra.Command {
 					return fmt.Errorf("reading --systemd-dropin-path: %w", err)
 				}
 				systemdDropIn = string(content)
+			}
+
+			// Same for the setup script.
+			var setupScript string
+			if flags.Changed("setup-script-path") && setupScriptPath != "" {
+				content, err := os.ReadFile(setupScriptPath)
+				if err != nil {
+					return fmt.Errorf("reading --setup-script-path: %w", err)
+				}
+				setupScript = string(content)
 			}
 
 			client, err := connectToServer()
@@ -150,6 +161,28 @@ func newConfigSetCmd() *cobra.Command {
 					fmt.Println("  Systemd drop-in: (removed)")
 				} else {
 					fmt.Printf("  Systemd drop-in: %s\n", systemdDropInPath)
+				}
+			}
+
+			if flags.Changed("setup-script-path") {
+				app.SetupScript = setupScript
+				if setupScript == "" {
+					app.SetupScriptRunHash = ""
+					fmt.Println("  Setup script: (removed)")
+				} else {
+					fmt.Printf("  Setup script: %s\n", setupScriptPath)
+				}
+			}
+
+			// Run the setup script immediately if one was set. The run hash is
+			// stamped only on success; on failure the setting is still saved
+			// (below), and the missing stamp means the next deploy retries.
+			var setupErr error
+			if flags.Changed("setup-script-path") && app.SetupScript != "" {
+				fmt.Println("Running setup script...")
+				setupErr = server.RunSetupScript(client, defaultRootDir, appName, app.SetupScript, os.Stdout, os.Stderr)
+				if setupErr == nil {
+					app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
 				}
 			}
 
@@ -238,10 +271,17 @@ func newConfigSetCmd() *cobra.Command {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 
+			if setupErr != nil {
+				fmt.Fprintf(os.Stderr, "\nERROR: the setup script failed: %v\n", setupErr)
+				fmt.Fprintf(os.Stderr, "The script setting was saved; it will be retried on the next deploy, or run it manually with `verna app setup run`.\n")
+			}
 			if healthCheckErr != nil {
 				fmt.Fprintf(os.Stderr, "\nERROR: the active slot (%s) is not healthy after the restart: %v\n", app.ActiveSlot, healthCheckErr)
 				fmt.Fprintf(os.Stderr, "The app may be DOWN. Fix the setting with `verna app config set`, or deploy a known-good release with `verna app deploy`. Check `verna app logs` for details.\n")
 				return fmt.Errorf("settings were saved, but the active slot failed its health check")
+			}
+			if setupErr != nil {
+				return fmt.Errorf("settings were saved, but the setup script failed")
 			}
 
 			fmt.Println("Settings updated.")
@@ -258,6 +298,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%); empty string removes the limit")
 	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%); empty string removes the limit")
 	cmd.Flags().StringVar(&systemdDropInPath, "systemd-dropin-path", "", "local path to a systemd drop-in file extending the app's unit; empty string removes the drop-in")
+	cmd.Flags().StringVar(&setupScriptPath, "setup-script-path", "", "local path to a host provisioning script run as root on the server; empty string removes the script")
 
 	return cmd
 }

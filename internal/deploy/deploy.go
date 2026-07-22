@@ -3,6 +3,7 @@ package deploy
 import (
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -123,7 +124,25 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		app.UnitContentHash = unitHash
 	}
 
-	// Step 10: Enable and restart systemd unit.
+	// Step 10: Run the app setup script if its content changed since the last
+	// successful run (or an earlier run failed and was never stamped). Runs as
+	// root on the host, before the target slot's restart, so a failing script
+	// aborts the deploy while the old slot is still serving. The stamp is
+	// persisted immediately: the script is idempotent by contract, but system
+	// provisioning is expensive enough that a later deploy failure shouldn't
+	// force a re-run.
+	if app.SetupScriptPending() {
+		fmt.Println("  Running setup script...")
+		if err := server.RunSetupScript(cfg.Client, cfg.RootDir, cfg.AppName, app.SetupScript, os.Stdout, os.Stderr); err != nil {
+			return nil, fmt.Errorf("setup script failed, deploy aborted: %w", err)
+		}
+		app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
+		if err := server.WriteState(cfg.Client, cfg.RootDir, cfg.State, cfg.Meta); err != nil {
+			fmt.Printf("  Warning: failed to write state after setup script: %v\n", err)
+		}
+	}
+
+	// Step 11: Enable and restart systemd unit.
 	fmt.Printf("  Starting %s...\n", unitName)
 	if _, err := cfg.Client.Run(fmt.Sprintf("systemctl enable %s", unitName)); err != nil {
 		return nil, fmt.Errorf("enabling %s: %w", unitName, err)
@@ -132,7 +151,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("restarting %s: %w", unitName, err)
 	}
 
-	// Step 11: Health check.
+	// Step 12: Health check.
 	healthTimeout := time.Duration(app.HealthCheckTimeout) * time.Second
 	fmt.Printf("  Waiting for health check (http://127.0.0.1:%d%s)...\n", targetPort, app.HealthCheckPath)
 	if err := health.WaitForHealthy(cfg.Client, targetPort, app.HealthCheckPath, healthTimeout); err != nil {
@@ -142,7 +161,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	fmt.Println("  Health check passed")
 
-	// Step 12: Update Caddy route.
+	// Step 13: Update Caddy route.
 	fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, targetPort)
 	routeCfg := caddy.RouteConfig{
 		AppName:             cfg.AppName,
@@ -156,7 +175,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("updating Caddy route: %w", err)
 	}
 
-	// Step 13: Stop and disable old slot (skip on first deploy).
+	// Step 14: Stop and disable old slot (skip on first deploy).
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
@@ -168,7 +187,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 14: Update verna.json.
+	// Step 15: Update verna.json.
 	slot := app.Slots[targetSlot]
 	slot.Release = cfg.ReleaseID
 	slot.DeployedAt = time.Now().UTC().Format(time.RFC3339)
@@ -179,7 +198,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		fmt.Printf("  Warning: failed to write state: %v\n", err)
 	}
 
-	// Step 15: Prune old releases.
+	// Step 16: Prune old releases.
 	pruned, err := pruneReleases(cfg.Client, cfg.RootDir, cfg.AppName, app)
 	if err != nil {
 		fmt.Printf("  Warning: prune failed: %v\n", err)
