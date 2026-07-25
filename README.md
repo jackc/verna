@@ -57,7 +57,7 @@ All app configuration (domains, env vars, health check settings, ports) lives on
 
 The server state file `/var/lib/verna/verna.json` tracks all app configuration and deployment state.
 
-Port pairs are auto-assigned during `app init`. Environment variables are managed via `verna app env set` and written to each slot's `env/runtime.env` automatically.
+Port pairs are auto-assigned during `app init`. Environment variables are managed via `verna app env set` and written to each slot's `.verna/env/runtime.env` automatically.
 
 ## Application contract
 
@@ -204,7 +204,7 @@ verna --ssh-host myserver app --app myapp env get DATABASE_URL
 verna --ssh-host myserver app --app myapp env unset SECRET_KEY
 ```
 
-Environment variables are stored in `verna.json` and written to each slot's `env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna. Names must be letters, digits and underscores and may not start with a digit, matching what systemd accepts. Values may not contain newlines, since `runtime.env` is line-oriented.
+Environment variables are stored in `verna.json` and written to each slot's `.verna/env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna. Names must be letters, digits and underscores and may not start with a digit, matching what systemd accepts. Values may not contain newlines, since `runtime.env` is line-oriented.
 
 An argument without an `=` is a **bare key**: its value is read from stdin rather than the command line, keeping secrets out of your shell history and out of the process table. If stdin is a terminal, verna prompts for the value with echo disabled; otherwise it reads stdin to EOF, stripping one trailing newline. Only one bare key is allowed per invocation when stdin is not a terminal, since a pipe carries no delimiter between values. An empty stdin is an error rather than an empty value, so a bare key in a script with nothing piped in cannot silently wipe a secret; use `KEY=` (with the `=`) to set the empty string.
 
@@ -287,7 +287,8 @@ Stops services, removes the systemd unit (including any drop-in), Caddy route, a
         20260307T120102Z-a1b2c3d4e5f6/  # immutable release
           bin/myapp
           public/
-          env/runtime.env
+          .verna/env/runtime.env
+          .verna/caddy-handle-template.json
         20260306T221500Z-f6e5d4c3b2a1/
           ...
       slots/
