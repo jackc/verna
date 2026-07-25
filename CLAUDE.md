@@ -53,6 +53,8 @@ Users extend/override the unit via a drop-in (`app config set --systemd-dropin-p
 ### Env var input
 `app env set` takes `KEY=VAL`, but an argument with no `=` is a *bare key*: its value is read from stdin instead of argv so secrets stay out of shell history and the process table. On a TTY the value is prompted for with echo disabled; otherwise stdin is read to EOF (one trailing newline stripped) so it composes with password managers, and at most one bare key is allowed since a pipe has no delimiter between values. Terminal handling is `golang.org/x/term`, wrapped in `cmd/verna/tty.go` to also restore terminal state on SIGHUP/SIGINT/SIGQUIT/SIGTERM (`term.ReadPassword` only restores on normal return) so an interrupted prompt can't leave the user's shell with echo off. Values may not contain newlines (`validateEnvValue`) — `runtime.env` is line-oriented and would be corrupted.
 
+Value quoting in `internal/server/env.go` targets systemd's env-file parser, which keeps the backslash of any escape it doesn't recognize — so `%q`-style escaping would deliver a literal `\t`. Only systemd's own specials (`"`, `\`, `` ` ``, `$`) are backslash-escaped; everything else, tabs and control characters included, is written literally inside double quotes. Whether a value is quoted at all is decided by an allowlist (`envValueSafe`), so characters inert to systemd but not to a shell sourcing the file are still quoted.
+
 ### CLI
 Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 

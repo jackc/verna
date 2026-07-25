@@ -23,7 +23,7 @@ func FormatRuntimeEnv(port int, envVars map[string]string) string {
 	for _, k := range keys {
 		v := envVars[k]
 		if needsQuoting(v) {
-			fmt.Fprintf(&b, "%s=%q\n", k, v)
+			fmt.Fprintf(&b, "%s=%s\n", k, quoteEnvValue(v))
 		} else {
 			fmt.Fprintf(&b, "%s=%s\n", k, v)
 		}
@@ -31,17 +31,54 @@ func FormatRuntimeEnv(port int, envVars map[string]string) string {
 	return b.String()
 }
 
+// envValueSafe are the punctuation characters that carry no meaning to either
+// systemd's env file parser or a shell, and so may be written unquoted
+// alongside ASCII letters and digits. Anything else is quoted; an allowlist
+// keeps a character that is inert to systemd but not to a shell sourcing the
+// file (a backtick, say) from slipping through.
+const envValueSafe = "_-.:/@+,=%"
+
 // needsQuoting returns true if a value contains characters that need quoting in a systemd EnvironmentFile.
 func needsQuoting(s string) bool {
 	if s == "" {
 		return true
 	}
-	for _, c := range s {
-		if c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\' || c == '#' || c == ';' || c == '$' {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		safe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			strings.IndexByte(envValueSafe, c) >= 0
+		if !safe {
 			return true
 		}
 	}
 	return false
+}
+
+// envValueEscape are the characters systemd's env file parser treats specially
+// inside double quotes (SHELL_NEED_ESCAPE in systemd's escape.h). Every other
+// character stands for itself, and a backslash before one of them is retained
+// literally — so Go's %q, which escapes tabs and control characters as \t and
+// friends, would hand the app a literal backslash-t.
+const envValueEscape = "\"\\`$"
+
+// quoteEnvValue double-quotes a value the way systemd's EnvironmentFile parser
+// reads it back. Newlines are rejected before a value ever reaches here (see
+// validateEnvValue in the CLI), so no line continuation is possible.
+func quoteEnvValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if strings.IndexByte(envValueEscape, c) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // WriteRuntimeEnv writes the runtime.env file for a given app and slot.

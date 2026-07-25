@@ -50,11 +50,40 @@ func TestFormatRuntimeEnvQuotedValues(t *testing.T) {
 	if !strings.Contains(result, `WITH_SPACE="hello world"`) {
 		t.Errorf("expected WITH_SPACE to be quoted, got %q", result)
 	}
-	if !strings.Contains(result, `WITH_DOLLAR="price$100"`) {
+	if !strings.Contains(result, `WITH_DOLLAR="price\$100"`) {
 		t.Errorf("expected WITH_DOLLAR to be quoted, got %q", result)
 	}
 	if !strings.Contains(result, `WITH_HASH="color#red"`) {
 		t.Errorf("expected WITH_HASH to be quoted, got %q", result)
+	}
+}
+
+// systemd's env file parser keeps the backslash of an escape it does not
+// recognize, so only its own special characters may be backslash-escaped and
+// everything else — tabs included — has to be written literally.
+func TestFormatRuntimeEnvEscaping(t *testing.T) {
+	env := map[string]string{
+		"WITH_TAB":       "a\tb",
+		"WITH_QUOTE":     `say "hi"`,
+		"WITH_BACKSLASH": `C:\path`,
+		"WITH_BACKTICK":  "a`b",
+		"WITH_DOLLAR":    "$HOME",
+		"WITH_BELL":      "a\x07b",
+	}
+	result := FormatRuntimeEnv(18001, env)
+
+	want := []string{
+		"WITH_TAB=\"a\tb\"",
+		`WITH_QUOTE="say \"hi\""`,
+		`WITH_BACKSLASH="C:\\path"`,
+		"WITH_BACKTICK=\"a\\`b\"",
+		`WITH_DOLLAR="\$HOME"`,
+		"WITH_BELL=\"a\x07b\"",
+	}
+	for _, w := range want {
+		if !strings.Contains(result, w) {
+			t.Errorf("expected %q in output, got %q", w, result)
+		}
 	}
 }
 
