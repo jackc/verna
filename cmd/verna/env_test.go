@@ -43,6 +43,23 @@ func TestValidateEnvKey(t *testing.T) {
 	}
 }
 
+func TestValidateEnvName(t *testing.T) {
+	valid := []string{"DATABASE_URL", "_UNDERSCORE", "lower_case", "A1", "X"}
+	for _, k := range valid {
+		if err := validateEnvName(k); err != nil {
+			t.Errorf("validateEnvName(%q): unexpected error: %v", k, err)
+		}
+	}
+
+	// systemd's env_name_is_valid drops these lines silently.
+	invalid := []string{"", "DATABASE-URL", "1ST", "WITH SPACE", "WITH.DOT", "UNICODÉ"}
+	for _, k := range invalid {
+		if err := validateEnvName(k); err == nil {
+			t.Errorf("validateEnvName(%q): expected error, got nil", k)
+		}
+	}
+}
+
 func TestValidateEnvValue(t *testing.T) {
 	valid := []string{"", "hunter2", "postgres://localhost/myapp", "a b c", "with=equals"}
 	for _, v := range valid {
@@ -88,6 +105,8 @@ func TestParseEnvSetArgsErrors(t *testing.T) {
 		{"PORT=8080"},      // reserved key
 		{"VERNA_SLOT"},     // reserved key, bare form
 		{"A=line1\nline2"}, // newline in value
+		{"DATABASE-URL=x"}, // name systemd would reject
+		{"1ST=x"},          // name starting with a digit
 	}
 	for _, args := range invalid {
 		if _, err := parseEnvSetArgs(args); err == nil {

@@ -26,6 +26,31 @@ func validateEnvKey(key string) error {
 	return nil
 }
 
+// validateEnvName rejects names systemd's EnvironmentFile parser would not
+// accept. It applies systemd's own rule (env_name_is_valid): a non-empty name
+// of ASCII letters, digits and underscores that does not start with a digit.
+// systemd drops an offending line silently, so without this check `env list`
+// would report a variable the process never receives.
+func validateEnvName(key string) error {
+	if key == "" {
+		return fmt.Errorf("env var name cannot be empty")
+	}
+	if key[0] >= '0' && key[0] <= '9' {
+		return fmt.Errorf("%s: env var name cannot start with a digit", key)
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		ok := c == '_' ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9')
+		if !ok {
+			return fmt.Errorf("%s: env var name may only contain letters, digits and underscores", key)
+		}
+	}
+	return nil
+}
+
 // validateEnvValue rejects values that cannot be represented in a systemd
 // EnvironmentFile, which is line-oriented — an embedded newline would either
 // truncate the value or be read back as a separate assignment.
@@ -53,6 +78,9 @@ func parseEnvSetArgs(args []string) ([]envAssignment, error) {
 		key, val, hasVal := strings.Cut(arg, "=")
 		if key == "" {
 			return nil, fmt.Errorf("invalid argument %q: key cannot be empty", arg)
+		}
+		if err := validateEnvName(key); err != nil {
+			return nil, err
 		}
 		if err := validateEnvKey(key); err != nil {
 			return nil, err
