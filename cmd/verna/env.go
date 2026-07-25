@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 
@@ -21,6 +23,103 @@ func validateEnvKey(key string) error {
 	if strings.HasPrefix(key, "VERNA_") {
 		return fmt.Errorf("%s: the VERNA_ prefix is reserved and managed by verna", key)
 	}
+	return nil
+}
+
+// validateEnvValue rejects values that cannot be represented in a systemd
+// EnvironmentFile, which is line-oriented — an embedded newline would either
+// truncate the value or be read back as a separate assignment.
+func validateEnvValue(key, val string) error {
+	if strings.ContainsAny(val, "\n\r") {
+		return fmt.Errorf("%s: value cannot contain a newline", key)
+	}
+	return nil
+}
+
+// envAssignment is one KEY=VAL pair to apply. Values given as a bare KEY on the
+// command line are read from stdin instead (see resolveStdinValues).
+type envAssignment struct {
+	key       string
+	val       string
+	fromStdin bool
+}
+
+// parseEnvSetArgs parses `env set` arguments. `KEY=VAL` carries the value
+// inline; a bare `KEY` defers the value to stdin so that secrets need not
+// appear in the shell history or the process table.
+func parseEnvSetArgs(args []string) ([]envAssignment, error) {
+	assignments := make([]envAssignment, 0, len(args))
+	for _, arg := range args {
+		key, val, hasVal := strings.Cut(arg, "=")
+		if key == "" {
+			return nil, fmt.Errorf("invalid argument %q: key cannot be empty", arg)
+		}
+		if err := validateEnvKey(key); err != nil {
+			return nil, err
+		}
+		if hasVal {
+			if err := validateEnvValue(key, val); err != nil {
+				return nil, err
+			}
+		}
+		assignments = append(assignments, envAssignment{key: key, val: val, fromStdin: !hasVal})
+	}
+	return assignments, nil
+}
+
+// resolveStdinValues fills in the values of assignments given as a bare KEY. On
+// a terminal each one is prompted for with echo disabled; otherwise stdin is
+// read to EOF, which makes the command pipeline-friendly:
+//
+//	pass show myapp/db-url | verna app env set DATABASE_URL
+func resolveStdinValues(assignments []envAssignment) error {
+	stdinFd := int(os.Stdin.Fd())
+	tty := isTerminal(stdinFd)
+
+	pending := 0
+	for _, a := range assignments {
+		if a.fromStdin {
+			pending++
+		}
+	}
+	if pending == 0 {
+		return nil
+	}
+	// A pipe or redirect is a single undelimited stream, so there is no way to
+	// tell where one value ends and the next begins.
+	if pending > 1 && !tty {
+		return fmt.Errorf("cannot read %d values from stdin: pass at most one bare KEY unless stdin is a terminal", pending)
+	}
+
+	for i := range assignments {
+		if !assignments[i].fromStdin {
+			continue
+		}
+
+		var val string
+		if tty {
+			fmt.Fprintf(os.Stderr, "Value for %s: ", assignments[i].key)
+			v, err := readPassword(stdinFd)
+			fmt.Fprintln(os.Stderr)
+			if err != nil {
+				return fmt.Errorf("reading value for %s: %w", assignments[i].key, err)
+			}
+			val = v
+		} else {
+			data, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return fmt.Errorf("reading value for %s from stdin: %w", assignments[i].key, err)
+			}
+			// Drop the trailing newline an echo or a text editor adds.
+			val = strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+		}
+
+		if err := validateEnvValue(assignments[i].key, val); err != nil {
+			return err
+		}
+		assignments[i].val = val
+	}
+
 	return nil
 }
 
@@ -113,32 +212,33 @@ func newEnvGetCmd() *cobra.Command {
 
 func newEnvSetCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "set KEY=VAL [KEY2=VAL2 ...]",
+		Use:   "set KEY=VAL|KEY [...]",
 		Short: "Set one or more environment variables",
-		Long:  "Sets environment variables and restarts the active slot if deployed.",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Sets environment variables and restarts the active slot if deployed.
+
+A bare KEY (no "=") reads the value from stdin instead of the command line, so
+that secrets stay out of the shell history and the process table. On a terminal
+the value is prompted for without echoing it; otherwise stdin is read to EOF:
+
+  verna app env set DATABASE_URL
+  pass show myapp/db-url | verna app env set DATABASE_URL
+
+Only one bare KEY may be given when stdin is not a terminal.`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
 			if err != nil {
 				return err
 			}
 
-			// Parse KEY=VAL pairs.
-			pairs := make(map[string]string)
-			for _, arg := range args {
-				idx := strings.IndexByte(arg, '=')
-				if idx < 0 {
-					return fmt.Errorf("invalid argument %q: expected KEY=VAL format", arg)
-				}
-				key := arg[:idx]
-				val := arg[idx+1:]
-				if key == "" {
-					return fmt.Errorf("invalid argument %q: key cannot be empty", arg)
-				}
-				if err := validateEnvKey(key); err != nil {
-					return err
-				}
-				pairs[key] = val
+			// Resolve values before connecting so a bad argument or an
+			// abandoned prompt costs nothing.
+			assignments, err := parseEnvSetArgs(args)
+			if err != nil {
+				return err
+			}
+			if err := resolveStdinValues(assignments); err != nil {
+				return err
 			}
 
 			client, err := connectToServer()
@@ -160,9 +260,9 @@ func newEnvSetCmd() *cobra.Command {
 			if app.Env == nil {
 				app.Env = make(map[string]string)
 			}
-			for k, v := range pairs {
-				app.Env[k] = v
-				fmt.Printf("Set %s\n", k)
+			for _, a := range assignments {
+				app.Env[a.key] = a.val
+				fmt.Printf("Set %s\n", a.key)
 			}
 
 			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {

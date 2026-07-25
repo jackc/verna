@@ -258,7 +258,7 @@ Built with **cobra** (`github.com/spf13/cobra`).
 | `verna app set` | Update app settings (domains, exec-path, caddy-handle-template, health check, retention, exec args) |
 | `verna app env list` | List all environment variables |
 | `verna app env get <key>` | Get the value of an environment variable |
-| `verna app env set KEY=VAL` | Set env vars, restart active slot |
+| `verna app env set KEY=VAL\|KEY` | Set env vars, restart active slot (bare `KEY` reads the value from stdin) |
 | `verna app env unset KEY` | Remove env vars, restart active slot |
 | `verna app deploy <tarball>` | Upload pre-built tarball, activate on inactive slot |
 | `verna app setup run` | Run the app's setup script (host provisioning) immediately |
@@ -351,6 +351,7 @@ verna/
 - `app env unset <app> KEY [...]` — remove vars, write runtime.env, restart active slot
 - Reusable `FormatRuntimeEnv` / `WriteRuntimeEnv` in `internal/server/env.go` for deploy command to reuse
 - PORT is reserved and always managed by verna
+- Secret-safe input ✓ — a bare `KEY` argument (no `=`) reads the value from stdin instead of argv: echo-disabled prompt on a TTY (`golang.org/x/term`, wrapped in `cmd/verna/tty.go`), otherwise stdin to EOF for pipelines. At most one bare key when stdin is not a terminal. Values containing newlines are rejected — `runtime.env` is line-oriented
 
 ### Phase 6: Artifact packaging ✓ (simplified)
 - Deploy accepts a pre-built `.tar.gz` file — the build system produces the tarball, not Verna

@@ -188,6 +188,12 @@ The script must be **idempotent** — it re-runs on every content change and on 
 # Set one or more variables (restarts the active slot)
 verna --ssh-host myserver app --app myapp env set DATABASE_URL=postgres://localhost/myapp SECRET_KEY=hunter2
 
+# Set a secret without putting it on the command line — prompts, echo disabled
+verna --ssh-host myserver app --app myapp env set SECRET_KEY
+
+# ...or pipe the value in (any command, file, or password manager)
+pass show myapp/secret-key | verna --ssh-host myserver app --app myapp env set SECRET_KEY
+
 # List all variables
 verna --ssh-host myserver app --app myapp env list
 
@@ -198,7 +204,9 @@ verna --ssh-host myserver app --app myapp env get DATABASE_URL
 verna --ssh-host myserver app --app myapp env unset SECRET_KEY
 ```
 
-Environment variables are stored in `verna.json` and written to each slot's `env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna.
+Environment variables are stored in `verna.json` and written to each slot's `env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna. Values may not contain newlines, since `runtime.env` is line-oriented.
+
+An argument without an `=` is a **bare key**: its value is read from stdin rather than the command line, keeping secrets out of your shell history and out of the process table. If stdin is a terminal, verna prompts for the value with echo disabled; otherwise it reads stdin to EOF, stripping one trailing newline. Only one bare key is allowed per invocation when stdin is not a terminal, since a pipe carries no delimiter between values. Note that `KEY=` (with the `=`) still means "set to the empty string".
 
 ### Deploy
 
