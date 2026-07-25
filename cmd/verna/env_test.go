@@ -128,4 +128,11 @@ func TestResolveStdinValuesErrors(t *testing.T) {
 	if err := resolveStdinValues(multiline); err == nil {
 		t.Error("multi-line piped value: expected error, got nil")
 	}
+
+	// Empty stdin must not silently wipe the variable; KEY= says that.
+	withStdin(t, "")
+	empty := []envAssignment{{key: "SECRET_KEY", fromStdin: true}}
+	if err := resolveStdinValues(empty); err == nil {
+		t.Error("empty piped stdin: expected error, got nil")
+	}
 }

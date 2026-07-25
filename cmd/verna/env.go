@@ -110,6 +110,12 @@ func resolveStdinValues(assignments []envAssignment) error {
 			if err != nil {
 				return fmt.Errorf("reading value for %s from stdin: %w", assignments[i].key, err)
 			}
+			// A closed or empty stdin — the common case in CI and in
+			// `ssh host 'verna ...'` — must not read as "set it to the empty
+			// string" and restart the live slot with the secret wiped.
+			if len(data) == 0 {
+				return fmt.Errorf("no value for %s on stdin: pass %s=VALUE to set it explicitly, or %s= for the empty string", assignments[i].key, assignments[i].key, assignments[i].key)
+			}
 			// Drop the trailing newline an echo or a text editor adds.
 			val = strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
 		}
