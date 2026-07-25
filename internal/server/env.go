@@ -57,8 +57,7 @@ func WriteRuntimeEnv(client *ssh.Client, rootDir, appName, slot string, port int
 
 	envPath := envDir + "/runtime.env"
 	tmpPath := envPath + ".tmp"
-	writeCmd := fmt.Sprintf("cat > %q << 'VERNA_ENV_EOF'\n%sVERNA_ENV_EOF", tmpPath, content)
-	if _, err := client.Run(writeCmd); err != nil {
+	if err := client.Upload(strings.NewReader(content), tmpPath); err != nil {
 		return fmt.Errorf("writing runtime.env: %w", err)
 	}
 	if _, err := client.Run(fmt.Sprintf("mv %q %q", tmpPath, envPath)); err != nil {
