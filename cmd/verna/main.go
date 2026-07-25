@@ -53,6 +53,7 @@ func main() {
 
 	appCmd := newAppCmd()
 	appCmd.AddCommand(newAppInitCmd())
+	appCmd.AddCommand(newAppListCmd())
 	configCmd := newConfigCmd()
 	configCmd.AddCommand(newConfigGetCmd())
 	configCmd.AddCommand(newConfigSetCmd())

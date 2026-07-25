@@ -350,6 +350,29 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	// AppList
+	t.Run("AppList", func(t *testing.T) {
+		out := runVernaOK(t, "app", "list")
+		if !strings.Contains(out, testAppName) {
+			t.Fatalf("app not in list: %s", out)
+		}
+		if !strings.Contains(out, testDomain) {
+			t.Fatalf("domain not in list: %s", out)
+		}
+
+		if !strings.Contains(out, "ACTIVE") {
+			t.Fatalf("missing table header: %s", out)
+		}
+
+		quiet := runVernaOK(t, "app", "list", "--quiet")
+		if strings.TrimSpace(quiet) != testAppName {
+			t.Fatalf("unexpected quiet output: %q", quiet)
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
 	// AppConfigList
 	t.Run("AppConfigList", func(t *testing.T) {
 		out := runVernaOK(t, "app", "--app", testAppName, "config", "list")

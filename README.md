@@ -128,6 +128,21 @@ Template variables: `{{.Dial}}` (e.g. `127.0.0.1:18001`) and `{{.SlotDir}}` (e.g
 
 Each deploy reads the template from the artifact, so different versions of your app can have different Caddy routing. Rollback restores the previous deployment's routing configuration.
 
+### List apps
+
+```sh
+verna --ssh-host myserver app list
+```
+
+```
+APP     DOMAINS                ACTIVE            RELEASE                          DEPLOYED
+blog    blog.example.com       blue (port 18001)  20260307T120102Z-a1b2c3d4e5f6   2026-03-07T12:01:15Z
+myapp   myapp.example.com      green (port 18004) 20260306T221500Z-f6e5d4c3b2a1   2026-03-06T22:15:12Z
+staging staging.example.com    -                  -                                -
+```
+
+Reads `verna.json` only — no per-app service or health probing, so it stays a single round trip. Use `app status` for detail on one app. `--quiet`/`-q` prints just the app names, one per line, for scripting.
+
 ### Manage app configuration
 
 ```sh

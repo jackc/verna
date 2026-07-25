@@ -255,6 +255,7 @@ Built with **cobra** (`github.com/spf13/cobra`).
 |---------|-------------|
 | `verna server init` | Initialize verna on the server (create `/var/lib/verna/`, `verna.json`) |
 | `verna app init` | Set up an app on the server (dirs, systemd unit, Caddy route, user) |
+| `verna app list` | List apps in `verna.json` with domains and current deployment (`-q` for names only) |
 | `verna app set` | Update app settings (domains, exec-path, caddy-handle-template, health check, retention, exec args) |
 | `verna app env list` | List all environment variables |
 | `verna app env get <key>` | Get the value of an environment variable |
@@ -371,6 +372,7 @@ verna/
 ### Phase 7.5: App management commands ✓
 - `app set` — update domains, exec-path, caddy-handle-template, health check, retention, exec args; regenerates systemd unit and restarts if needed
 - `app delete` — stop services, remove systemd unit, Caddy route, app directory, state entry (with confirmation prompt)
+- `app list` — table of every app in `verna.json` (domains, active slot/port, release, deploy time); state-only, one round trip, `-q` for names
 
 ### Phase 8: Supporting commands
 - `status` — read verna.json, check systemd unit status, health check
