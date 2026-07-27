@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -83,7 +84,8 @@ func newRollbackCmd() *cobra.Command {
 			}
 			fmt.Println("  Health check passed")
 
-			// Switch Caddy traffic to the target slot.
+			// Switch Caddy traffic and durably record the new active slot
+			// before stopping the old one.
 			fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, target.Port)
 			routeCfg := caddy.RouteConfig{
 				AppName:             appName,
@@ -93,24 +95,56 @@ func newRollbackCmd() *cobra.Command {
 				CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(targetSlot),
 				SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, targetSlot),
 			}
-			if err := caddy.UpdateAppRoute(client, routeCfg); err != nil {
-				return fmt.Errorf("updating Caddy route: %w", err)
+			previousActiveSlot := app.ActiveSlot
+			previous := app.Slots[previousActiveSlot]
+			previousRouteCfg := caddy.RouteConfig{
+				AppName:             appName,
+				CaddyServer:         app.CaddyServer,
+				Domains:             app.Domains,
+				Port:                previous.Port,
+				CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(previousActiveSlot),
+				SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, previousActiveSlot),
+			}
+			previousLastModifiedBy := state.LastModifiedBy
+			persist := func() error {
+				app.ActiveSlot = targetSlot
+				if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+					app.ActiveSlot = previousActiveSlot
+					state.LastModifiedBy = previousLastModifiedBy
+					return err
+				}
+				return nil
+			}
+			cleanupTarget := func() error {
+				var cleanupErrors []error
+				if _, err := client.Run(fmt.Sprintf("systemctl stop %s", targetUnit)); err != nil {
+					cleanupErrors = append(cleanupErrors, err)
+				}
+				if _, err := client.Run(fmt.Sprintf("systemctl disable %s", targetUnit)); err != nil {
+					cleanupErrors = append(cleanupErrors, err)
+				}
+				return errors.Join(cleanupErrors...)
+			}
+			if err := caddy.CommitRouteSwitch(
+				routeCfg,
+				previousRouteCfg,
+				func(route caddy.RouteConfig) error {
+					return caddy.UpdateAppRoute(client, route)
+				},
+				persist,
+				cleanupTarget,
+			); err != nil {
+				return fmt.Errorf("committing rollback traffic state: %w", err)
 			}
 
 			// Stop and disable the old (previously active) slot.
-			oldUnit := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
+			oldUnit := fmt.Sprintf("%s@%s.service", appName, previousActiveSlot)
 			fmt.Printf("  Stopping %s...\n", oldUnit)
 			if _, err := client.Run(fmt.Sprintf("systemctl stop %s", oldUnit)); err != nil {
 				fmt.Printf("  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
 			}
 			if _, err := client.Run(fmt.Sprintf("systemctl disable %s", oldUnit)); err != nil {
 				fmt.Printf("  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
-			}
-
-			// Update state.
-			app.ActiveSlot = targetSlot
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
-				fmt.Printf("  Warning: failed to write state: %v\n", err)
 			}
 
 			fmt.Printf("\nRollback complete:\n")

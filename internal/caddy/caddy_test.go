@@ -2,6 +2,7 @@ package caddy
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -263,5 +264,26 @@ func TestValidateHandleTemplate_NotArray(t *testing.T) {
 	err := ValidateHandleTemplate(`{"handler": "reverse_proxy"}`)
 	if err == nil {
 		t.Error("expected error for template producing JSON object instead of array")
+	}
+}
+
+func TestValidateHandleTemplate_RejectsReservedNestedID(t *testing.T) {
+	err := ValidateHandleTemplate(
+		`[{"handler":"subroute","routes":[{"@id":"verna_operator","handle":[{"handler":"static_response","body":"ok"}]}]}]`,
+	)
+	if err == nil {
+		t.Fatal("expected reserved ID error")
+	}
+	if got := err.Error(); !strings.Contains(got, "verna_operator") || !strings.Contains(got, "reserved") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateHandleTemplate_AllowsUnreservedNestedID(t *testing.T) {
+	err := ValidateHandleTemplate(
+		`[{"handler":"subroute","routes":[{"@id":"operator_route","handle":[{"handler":"static_response","body":"ok"}]}]}]`,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

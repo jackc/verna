@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -300,6 +302,7 @@ func newServerCaddyCmd() *cobra.Command {
 		Short: "Inspect and manage the server-wide Caddy installation",
 	}
 	cmd.AddCommand(newServerCaddyStatusCmd())
+	cmd.AddCommand(newServerCaddySyncCmd())
 	return cmd
 }
 
@@ -325,6 +328,145 @@ func newServerCaddyStatusCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newServerCaddySyncCmd() *cobra.Command {
+	var dryRun bool
+	var prune bool
+	var yes bool
+
+	cmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Reconcile Verna-owned Caddy routes with server state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := connectToServer()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			state, err := server.ReadState(client, defaultRootDir)
+			if err != nil {
+				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
+			}
+
+			options := caddy.SyncOptions{
+				RootDir: defaultRootDir,
+				DryRun:  dryRun,
+				Prune:   prune,
+			}
+
+			// A pruning run is first planned without mutation so every stale
+			// reserved route can be shown before confirmation.
+			if prune && !dryRun {
+				preflight := options
+				preflight.DryRun = true
+				plan, planErr := caddy.SyncRoutes(client, state, preflight)
+				printCaddySyncPlan(plan, true)
+				if planErr != nil {
+					return planErr
+				}
+				if len(plan.Stale) > 0 && !yes {
+					fmt.Printf("\nPrune %d stale %s route(s)? [y/N] ", len(plan.Stale), caddy.RouteIDPrefix)
+					answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+					if strings.TrimSpace(strings.ToLower(answer)) != "y" {
+						fmt.Println("Aborted.")
+						return nil
+					}
+				}
+				options.PruneRouteIDs = make([]string, 0, len(plan.Stale))
+				for _, stale := range plan.Stale {
+					options.PruneRouteIDs = append(options.PruneRouteIDs, stale.RouteID)
+				}
+
+				fmt.Println("\nApplying Caddy route sync...")
+				applied, applyErr := caddy.SyncRoutes(client, state, options)
+				if applyErr != nil {
+					return applyErr
+				}
+				printCaddySyncSummary(applied)
+				return nil
+			}
+
+			plan, syncErr := caddy.SyncRoutes(client, state, options)
+			printCaddySyncPlan(plan, dryRun)
+			return syncErr
+		},
+	}
+
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "compare and classify routes without changing Caddy")
+	cmd.Flags().BoolVar(&prune, "prune", false, "remove stale routes in Verna's reserved ID namespace")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the pruning confirmation prompt")
+	return cmd
+}
+
+func printCaddySyncPlan(plan caddy.SyncPlan, dryRun bool) {
+	title := "Caddy route sync"
+	if dryRun {
+		title += " dry run"
+	}
+	fmt.Println(title)
+
+	for _, item := range plan.Servers {
+		switch {
+		case item.BlockedReason != "":
+			fmt.Printf("  BLOCKED server %s: %s\n", item.Name, item.BlockedReason)
+		case item.WillCreate:
+			verb := "create"
+			if plan.Applied {
+				verb = "created"
+			}
+			fmt.Printf("  %-7s server %s from recorded bootstrap\n", verb, item.Name)
+		}
+	}
+	for _, item := range plan.Routes {
+		switch item.Disposition {
+		case caddy.SyncInSync:
+			fmt.Printf("  ok      %s on server %s\n", item.RouteID, item.Server)
+		case caddy.SyncMissing:
+			verb := "create"
+			if plan.Applied {
+				verb = "created"
+			}
+			fmt.Printf("  %-7s %s on server %s (%s)\n", verb, item.RouteID, item.Server, item.Detail)
+		case caddy.SyncDrifted:
+			verb := "repair"
+			if plan.Applied {
+				verb = "repaired"
+			}
+			fmt.Printf("  %-7s %s on server %s (%s)\n", verb, item.RouteID, item.Server, item.Detail)
+		default:
+			fmt.Printf("  BLOCKED %s (%s)\n", item.RouteID, item.Detail)
+		}
+	}
+	for _, stale := range plan.Stale {
+		if plan.Prune {
+			verb := "prune"
+			if plan.Applied {
+				verb = "pruned"
+			}
+			fmt.Printf("  %-7s %s from server %s\n", verb, stale.RouteID, stale.Server)
+		} else {
+			fmt.Printf("  keep    stale %s on server %s (use --prune to remove)\n", stale.RouteID, stale.Server)
+		}
+	}
+	for _, blocker := range plan.Blockers {
+		fmt.Printf("  BLOCKED %s\n", blocker)
+	}
+	if len(plan.Servers) == 0 && len(plan.Routes) == 0 && len(plan.Stale) == 0 {
+		fmt.Println("  No Verna routes are declared or present.")
+	}
+}
+
+func printCaddySyncSummary(plan caddy.SyncPlan) {
+	repairs := 0
+	for _, item := range plan.Routes {
+		if item.Disposition == caddy.SyncMissing || item.Disposition == caddy.SyncDrifted {
+			repairs++
+		}
+	}
+	fmt.Printf("Caddy route sync complete: %d route repair(s), %d stale route(s) pruned.\n", repairs, len(plan.Stale))
 }
 
 func caddyDoctorResults(client *ssh.Client, state *server.CaddyState) []checkResult {

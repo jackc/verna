@@ -270,7 +270,7 @@ func UpdateAppRoute(client *ssh.Client, cfg RouteConfig) error {
 		return fmt.Errorf("building route JSON: %w", err)
 	}
 
-	id := "verna_" + cfg.AppName
+	id := RouteID(cfg.AppName)
 	req, err := http.NewRequest(http.MethodPatch, fmt.Sprintf("%s/id/%s", caddyBaseURL, id), bytes.NewReader(routeJSON))
 	if err != nil {
 		return fmt.Errorf("updating Caddy route for %s: %w", cfg.AppName, err)
@@ -298,7 +298,7 @@ func UpdateAppRoute(client *ssh.Client, cfg RouteConfig) error {
 
 // DeleteAppRoute removes the Caddy route for the app via the admin API.
 func DeleteAppRoute(client *ssh.Client, appName string) error {
-	id := "verna_" + appName
+	id := RouteID(appName)
 	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/id/%s", caddyBaseURL, id), nil)
 	if err != nil {
 		return fmt.Errorf("deleting Caddy route for %s: %w", appName, err)
@@ -324,7 +324,7 @@ func buildRouteJSON(cfg RouteConfig) ([]byte, error) {
 	}
 
 	route := map[string]any{
-		"@id": "verna_" + cfg.AppName,
+		"@id": RouteID(cfg.AppName),
 		"match": []map[string]any{
 			{"host": cfg.Domains},
 		},
@@ -356,8 +356,38 @@ func renderHandleTemplate(tmpl string, data HandleTemplateData) ([]byte, error) 
 	if err := json.Unmarshal(buf.Bytes(), &arr); err != nil {
 		return nil, fmt.Errorf("template output is not a valid JSON array: %w", err)
 	}
+	for _, raw := range arr {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, fmt.Errorf("decoding template handler: %w", err)
+		}
+		if id, found := findReservedRouteID(value); found {
+			return nil, fmt.Errorf("template assigns reserved Caddy ID %q (%s* IDs are managed by Verna)", id, RouteIDPrefix)
+		}
+	}
 
 	return buf.Bytes(), nil
+}
+
+func findReservedRouteID(value any) (string, bool) {
+	switch value := value.(type) {
+	case []any:
+		for _, child := range value {
+			if id, found := findReservedRouteID(child); found {
+				return id, true
+			}
+		}
+	case map[string]any:
+		if id, ok := value["@id"].(string); ok && strings.HasPrefix(id, RouteIDPrefix) {
+			return id, true
+		}
+		for _, child := range value {
+			if id, found := findReservedRouteID(child); found {
+				return id, true
+			}
+		}
+	}
+	return "", false
 }
 
 // ValidateHandleTemplate checks that the given template string is a valid Go

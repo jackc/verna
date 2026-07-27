@@ -40,7 +40,7 @@ Verna-managed files within a release/slot directory are stored under a `.verna/`
 - `.verna/caddy-handle-template.json` — the Caddy handle template used for this deployment
 
 ### Deploy state machine
-The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, reconcile the systemd unit, run the app setup script if pending, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). If anything fails before the Caddy switch, the old slot stays live.
+The deploy targets the inactive slot: upload tarball, unpack to release dir, update symlink, write caddy template and env file to `.verna/`, reconcile the systemd unit, run the app setup script if pending, restart systemd unit, health check, then atomically switch Caddy's upstream via its admin API (localhost:2019). The new active slot is durably written to `verna.json` before the old slot is stopped. If that write fails, the route is restored and the new target is stopped, so successful deploy/rollback traffic always agrees with authoritative state.
 
 ### Systemd unit as derived state
 The per-app template unit (`<app>@.service`) is generated from the current verna template + app config. `verna.json` stores a `unit_content_hash` per app; every deploy re-renders the unit and, on hash mismatch (template changed in a newer verna, or the app predates stamping), rewrites it (verify + daemon-reload) right before restarting the target slot — so template upgrades are health-check-gated like release upgrades. `systemd.InstallTemplateUnit` is the shared generate/verify/install/reload path used by `app init`, `app config set`, and deploy; `verna status` flags apps whose unit is out of date.
@@ -56,10 +56,12 @@ Users extend/override the unit via a drop-in (`app config set --systemd-dropin-p
 Value quoting in `internal/server/env.go` targets systemd's env-file parser, which keeps the backslash of any escape it doesn't recognize — so `%q`-style escaping would deliver a literal `\t`. Only systemd's own specials (`"`, `\`, `` ` ``, `$`) are backslash-escaped; everything else, tabs and control characters included, is written literally inside double quotes. Whether a value is quoted at all is decided by an allowlist (`envValueSafe`), so characters inert to systemd but not to a shell sourcing the file are still quoted.
 
 ### Caddy lifecycle state
-`verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`; Verna continues to manage only its `verna_*` routes through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records; app init immediately persists a newly bootstrapped server and its listeners before adding a route.
+`verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`; Verna continues to manage only its reserved `verna_*` routes through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records; app init immediately persists a newly bootstrapped server and its listeners before adding a route.
+
+`server caddy sync` treats state as desired route configuration. It performs a full read/classification before mutation, refuses other-slot ambiguity, health-checks state-declared active deployments, and changes only exact expected route IDs. A missing server is bootstrapped only from a Verna-owned provenance record. Mutations use Caddy ETags with `If-Match` and bounded HTTP 412 retries. Stale reserved IDs are deleted only with explicit `--prune` confirmation.
 
 ### CLI
-Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy status`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
+Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy {status,sync}`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 
 ## Key Design Constraints
 

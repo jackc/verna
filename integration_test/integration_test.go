@@ -544,6 +544,54 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	// CaddyRouteSync — repair an out-of-band deletion, then prune only a stale
+	// reserved route while preserving unrelated administrator configuration.
+	t.Run("CaddyRouteSync", func(t *testing.T) {
+		runOnServer(t, fmt.Sprintf(
+			`curl -sf -X DELETE http://localhost:2019/id/verna_%s`,
+			testAppName,
+		))
+
+		out := runVernaOK(t, "server", "caddy", "sync", "--dry-run")
+		if !strings.Contains(out, "create") || !strings.Contains(out, "verna_"+testAppName) {
+			t.Fatalf("dry-run did not classify missing route:\n%s", out)
+		}
+		runOnServer(t, fmt.Sprintf(
+			`test "$(curl -s -o /dev/null -w '%%{http_code}' http://localhost:2019/id/verna_%s)" = 404`,
+			testAppName,
+		))
+
+		out = runVernaOK(t, "server", "caddy", "sync")
+		if !strings.Contains(out, "created") {
+			t.Fatalf("sync did not report repaired route:\n%s", out)
+		}
+		healthOut := runOnServer(t, fmt.Sprintf(
+			`curl -sf -H "Host: %s" http://127.0.0.1:80/health`,
+			testDomain,
+		))
+		if !strings.Contains(healthOut, "ok") {
+			t.Fatalf("app not reachable after route sync: %s", healthOut)
+		}
+
+		runOnServer(t, `curl -sf -X POST -H "Content-Type: application/json" -d '{"@id":"verna_stale_itest","handle":[{"handler":"static_response","body":"stale"}]}' http://localhost:2019/config/apps/http/servers/verna/routes`)
+		runOnServer(t, `curl -sf -X POST -H "Content-Type: application/json" -d '{"@id":"administrator_itest","handle":[{"handler":"static_response","body":"admin"}]}' http://localhost:2019/config/apps/http/servers/verna/routes`)
+
+		out = runVernaOK(t, "server", "caddy", "sync", "--dry-run", "--prune")
+		if !strings.Contains(out, "verna_stale_itest") {
+			t.Fatalf("prune dry-run did not list stale route:\n%s", out)
+		}
+		out = runVernaOK(t, "server", "caddy", "sync", "--prune", "--yes")
+		if !strings.Contains(out, "1 stale route(s) pruned") {
+			t.Fatalf("prune did not report one removal:\n%s", out)
+		}
+		runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/verna_stale_itest)" = 404`)
+		runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/administrator_itest)" = 200`)
+		runOnServer(t, `curl -sf -X DELETE http://localhost:2019/id/administrator_itest`)
+	})
+	if t.Failed() {
+		return
+	}
+
 	// UnitReconciliation — the unit file is derived state, reconciled on
 	// deploy. Simulate an app installed by an older verna: no stored unit hash
 	// in verna.json and an outdated unit file on disk. Status must flag it,

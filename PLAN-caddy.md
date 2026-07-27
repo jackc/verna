@@ -7,7 +7,7 @@ completed phases in PLAN.md.
 ## Implementation progress
 
 - [x] Phase 1: ownership discovery and read-only status
-- [ ] Phase 2: route/state consistency and scoped sync
+- [x] Phase 2: route/state consistency and scoped sync
 - [ ] Phase 3: official package foundation and automatic updates
 - [ ] Phases 4–5: transactional custom binary upgrade and rollback
 - [ ] Phase 6: build manifest and hosted download API

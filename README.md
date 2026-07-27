@@ -22,10 +22,11 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 8. Restart the slot's systemd unit
 9. Health check the new instance
 10. Switch Caddy's upstream to the new slot
-11. Stop the old slot
-12. Prune old releases beyond retention limit
+11. Atomically persist the new active-slot state
+12. Stop the old slot
+13. Prune old releases beyond retention limit
 
-If the health check fails, the old slot stays live — nothing changes. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
+If the health check fails, the old slot stays live — nothing changes. If the state write after a traffic switch fails, Verna restores the old route and stops the new target rather than reporting a successful deploy with stale state. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
 
 ## Installation
 
@@ -100,6 +101,25 @@ verna --ssh-host myserver server caddy status
 ```
 
 Reports the configured management mode, source and service, the resolved `ExecStart` binary, selected and running versions and SHA-256 digests, non-standard modules, admin API health, local package/update configuration, and drift between desired state, the last successful installation receipt, and the live host. If an older external state has no configured service, Verna attempts read-only discovery from the process listening on the admin endpoint.
+
+### Reconcile Caddy routes
+
+```sh
+# Compare and classify without changing Caddy
+verna --ssh-host myserver server caddy sync --dry-run
+
+# Repair missing routes and unambiguous drift
+verna --ssh-host myserver server caddy sync
+
+# Also remove stale Verna route IDs (prompts for confirmation)
+verna --ssh-host myserver server caddy sync --prune
+```
+
+Sync rebuilds only the exact application routes declared by `verna.json` and preserves all unrelated Caddy configuration. Before repairing a deployed app's route, it verifies that the state-declared service and health endpoint are healthy. A route pointing at the other blue/green slot is treated as ambiguous and is never overwritten automatically.
+
+Missing HTTP servers are recreated only when `caddy_servers` records that Verna created the server and includes its original bootstrap listeners. Verna never guesses listeners or TLS settings for an external server. Concurrent Caddy changes are protected by ETag/`If-Match` checks and bounded retries.
+
+Route IDs beginning with `verna_` are reserved for Verna. Normal sync preserves stale IDs in that namespace and reports them; `--prune` is the explicit, confirmed operation that removes the exact IDs shown in its preview. A reserved ID that appears concurrently after confirmation is preserved for the next run. Non-`verna_` routes are never pruned.
 
 ### Check server prerequisites
 
@@ -247,7 +267,7 @@ tar czf myapp.tar.gz -C dist .
 verna --ssh-host myserver app --app myapp deploy myapp.tar.gz
 ```
 
-The deploy command takes a `.tar.gz` file as its argument. The build system (goreleaser, Makefile, CI script, etc.) is responsible for producing the tarball. Verna uploads it to the server, unpacks it, and validates that the executable exists. The binary path is configured as an app-level setting (see `app init` above). The Caddy handle template is read from the artifact at the configured path (see `app init`), so each deploy can have its own routing configuration.
+The deploy command takes a `.tar.gz` file as its argument. The build system (goreleaser, Makefile, CI script, etc.) is responsible for producing the tarball. Verna uploads it to the server, unpacks it, and validates that the executable exists. The binary path is configured as an app-level setting (see `app init` above). The Caddy handle template is read from the artifact at the configured path (see `app init`), so each deploy can have its own routing configuration. After switching Caddy, Verna writes the new active slot to `verna.json` before stopping the old service; a failed state write restores the previous route and stops the target.
 
 Old releases beyond the retention limit (default 5) are automatically pruned after each successful deploy.
 

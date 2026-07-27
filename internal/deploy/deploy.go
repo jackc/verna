@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -161,7 +162,8 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	fmt.Println("  Health check passed")
 
-	// Step 13: Update Caddy route.
+	// Step 13: Switch the Caddy route and durably record the new traffic
+	// state. The old slot remains running until both operations succeed.
 	fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, targetPort)
 	routeCfg := caddy.RouteConfig{
 		AppName:             cfg.AppName,
@@ -171,11 +173,63 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		CaddyHandleTemplate: cfg.CaddyHandleTemplate,
 		SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, targetSlot),
 	}
-	if err := caddy.UpdateAppRoute(cfg.Client, routeCfg); err != nil {
-		return nil, fmt.Errorf("updating Caddy route: %w", err)
+	previousSlot := activeSlot
+	if previousSlot == "" {
+		previousSlot = "blue"
+	}
+	previousRouteCfg := caddy.RouteConfig{
+		AppName:             cfg.AppName,
+		CaddyServer:         app.CaddyServer,
+		Domains:             app.Domains,
+		Port:                app.Slots[previousSlot].Port,
+		CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(previousSlot),
+		SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, previousSlot),
+	}
+	if activeSlot == "" {
+		previousRouteCfg.CaddyHandleTemplate = caddy.DefaultHandleTemplate
 	}
 
-	// Step 14: Stop and disable old slot (skip on first deploy).
+	previousTargetState := app.Slots[targetSlot]
+	previousLastModifiedBy := cfg.State.LastModifiedBy
+	persist := func() error {
+		slot := app.Slots[targetSlot]
+		slot.Release = cfg.ReleaseID
+		slot.DeployedAt = time.Now().UTC().Format(time.RFC3339)
+		slot.CaddyHandleTemplate = cfg.CaddyHandleTemplate
+		app.Slots[targetSlot] = slot
+		app.ActiveSlot = targetSlot
+		if err := server.WriteState(cfg.Client, cfg.RootDir, cfg.State, cfg.Meta); err != nil {
+			app.Slots[targetSlot] = previousTargetState
+			app.ActiveSlot = activeSlot
+			cfg.State.LastModifiedBy = previousLastModifiedBy
+			return err
+		}
+		return nil
+	}
+	cleanupTarget := func() error {
+		var cleanupErrors []error
+		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl stop %s", unitName)); err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+		}
+		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl disable %s", unitName)); err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+		}
+		return errors.Join(cleanupErrors...)
+	}
+	if err := caddy.CommitRouteSwitch(
+		routeCfg,
+		previousRouteCfg,
+		func(route caddy.RouteConfig) error {
+			return caddy.UpdateAppRoute(cfg.Client, route)
+		},
+		persist,
+		cleanupTarget,
+	); err != nil {
+		return nil, err
+	}
+
+	// Step 14: Stop and disable old slot (skip on first deploy). Traffic and
+	// its authoritative state are already committed at this point.
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
@@ -187,18 +241,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 15: Update verna.json.
-	slot := app.Slots[targetSlot]
-	slot.Release = cfg.ReleaseID
-	slot.DeployedAt = time.Now().UTC().Format(time.RFC3339)
-	slot.CaddyHandleTemplate = cfg.CaddyHandleTemplate
-	app.Slots[targetSlot] = slot
-	app.ActiveSlot = targetSlot
-	if err := server.WriteState(cfg.Client, cfg.RootDir, cfg.State, cfg.Meta); err != nil {
-		fmt.Printf("  Warning: failed to write state: %v\n", err)
-	}
-
-	// Step 16: Prune old releases.
+	// Step 15: Prune old releases.
 	pruned, err := pruneReleases(cfg.Client, cfg.RootDir, cfg.AppName, app)
 	if err != nil {
 		fmt.Printf("  Warning: prune failed: %v\n", err)
