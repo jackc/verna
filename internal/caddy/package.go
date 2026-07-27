@@ -353,6 +353,64 @@ func ValidatePackageAdoption(status LifecycleStatus) error {
 	return nil
 }
 
+// PackageAlternativeTransitionRequired reports whether package ownership was
+// already recorded while a Verna-managed custom alternative remains selected.
+// This makes an interrupted custom-to-package transition safely resumable.
+func PackageAlternativeTransitionRequired(runner commandRunner) (bool, error) {
+	truenameOutput, err := runner.Run("dpkg-divert --truename /usr/bin/caddy")
+	if err != nil {
+		return false, fmt.Errorf("inspecting Caddy package diversion: %w", err)
+	}
+	switch truename := strings.TrimSpace(truenameOutput); truename {
+	case "/usr/bin/caddy":
+		return false, nil
+	case "/usr/bin/caddy.default":
+		selectedPath, err := selectedCaddyPath(runner)
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case selectedPath == "/usr/bin/caddy.default":
+			return false, nil
+		case customBinaryPathPattern.MatchString(selectedPath):
+			return true, nil
+		default:
+			return false, fmt.Errorf("selected Caddy alternative has unexpected path %q", selectedPath)
+		}
+	default:
+		return false, fmt.Errorf("unexpected Caddy package diversion target %q", truename)
+	}
+}
+
+// ValidatePackageAlternativeSelection verifies that /usr/bin/caddy resolves to
+// the official package payload, including layouts where that payload remains
+// diverted so future package upgrades continue to update it.
+func ValidatePackageAlternativeSelection(runner commandRunner) error {
+	truenameOutput, err := runner.Run("dpkg-divert --truename /usr/bin/caddy")
+	if err != nil {
+		return fmt.Errorf("inspecting Caddy package diversion: %w", err)
+	}
+	truename := strings.TrimSpace(truenameOutput)
+	var expectedPath string
+	switch truename {
+	case "/usr/bin/caddy":
+		expectedPath = "/usr/bin/caddy"
+	case "/usr/bin/caddy.default":
+		expectedPath = "/usr/bin/caddy.default"
+	default:
+		return fmt.Errorf("unexpected Caddy package diversion target %q", truename)
+	}
+	selectedPath, err := selectedCaddyPath(runner)
+	if err != nil {
+		return err
+	}
+	if selectedPath != expectedPath {
+		return fmt.Errorf("official Caddy package alternative is not selected: /usr/bin/caddy resolves to %q instead of %q",
+			selectedPath, expectedPath)
+	}
+	return nil
+}
+
 func VerifyPackageBinaryOwnership(runner commandRunner) error {
 	output, err := runner.Run("dpkg-query -S /usr/bin/caddy")
 	if err != nil {

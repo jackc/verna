@@ -1,12 +1,15 @@
 package ssh
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -22,6 +25,15 @@ type ConnectConfig struct {
 
 type Client struct {
 	client *ssh.Client
+}
+
+var remoteLockPathPattern = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
+
+// Lock is a remote flock lease held by a live SSH session. Closing the lease
+// releases the kernel lock even when the client disconnects unexpectedly.
+type Lock struct {
+	session *ssh.Session
+	stdin   io.WriteCloser
 }
 
 func Connect(cfg ConnectConfig) (*Client, error) {
@@ -147,6 +159,80 @@ func (c *Client) RunStreaming(cmd string, stdout, stderr io.Writer) error {
 	session.Stderr = stderr
 
 	return session.Run(cmd)
+}
+
+// AcquireLock acquires an exclusive, non-blocking remote flock and keeps the
+// lock-holder process alive until the returned lease is closed.
+func (c *Client) AcquireLock(path string) (*Lock, error) {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path ||
+		!remoteLockPathPattern.MatchString(path) {
+		return nil, fmt.Errorf("remote lock path must be a safe absolute path")
+	}
+
+	session, err := c.client.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("creating SSH lock session: %w", err)
+	}
+
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		session.Close()
+		return nil, fmt.Errorf("opening SSH lock input: %w", err)
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		stdin.Close()
+		session.Close()
+		return nil, fmt.Errorf("opening SSH lock output: %w", err)
+	}
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
+
+	command := fmt.Sprintf(
+		"flock --exclusive --nonblock %q sh -c 'printf \"VERNA_LOCKED\\n\"; cat >/dev/null'",
+		path,
+	)
+	if err := session.Start(command); err != nil {
+		stdin.Close()
+		session.Close()
+		return nil, fmt.Errorf("starting remote lock holder: %w", err)
+	}
+
+	line, readErr := bufio.NewReader(stdout).ReadString('\n')
+	if readErr != nil || line != "VERNA_LOCKED\n" {
+		stdin.Close()
+		waitErr := session.Wait()
+		session.Close()
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = "another lifecycle operation may already be running"
+		}
+		if waitErr != nil {
+			return nil, fmt.Errorf("acquiring remote lock %s: %w: %s", path, waitErr, detail)
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("acquiring remote lock %s: %w: %s", path, readErr, detail)
+		}
+		return nil, fmt.Errorf("acquiring remote lock %s: unexpected lock-holder response", path)
+	}
+
+	return &Lock{session: session, stdin: stdin}, nil
+}
+
+// Close releases the remote lock. It is safe to call more than once.
+func (l *Lock) Close() error {
+	if l == nil || l.session == nil {
+		return nil
+	}
+	_ = l.stdin.Close()
+	err := l.session.Wait()
+	_ = l.session.Close()
+	l.session = nil
+	l.stdin = nil
+	if err != nil {
+		return fmt.Errorf("releasing remote lock: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) Close() error {

@@ -440,6 +440,10 @@ func DetectLifecycleDrift(state *server.CaddyState, observed LifecycleStatus) []
 				version != state.Installed.CaddyVersion {
 				drift = append(drift, fmt.Sprintf("desired core version %s differs from installed receipt %s", version, state.Installed.CaddyVersion))
 			}
+			if digest := state.Desired.BinarySHA256; digest != "" &&
+				digest != state.Installed.BinarySHA256 {
+				drift = append(drift, "desired binary digest differs from installed receipt")
+			}
 			drift = append(drift, detectModuleDrift(state.Desired.Modules, state.Installed.ResolvedModules)...)
 		}
 	}

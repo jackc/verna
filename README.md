@@ -130,8 +130,69 @@ To apply the repository's current candidate immediately:
 verna --ssh-host myserver server caddy upgrade
 ```
 
-Custom binary installation and transactional rollback are planned but are not
-available yet.
+For a custom build produced locally or in CI (for example with `xcaddy`), use
+binary mode:
+
+```sh
+verna --ssh-host myserver server caddy install \
+  --source binary --binary ./caddy
+
+# Later, supply every replacement artifact explicitly
+verna --ssh-host myserver server caddy upgrade --binary ./caddy-new
+
+# Return to the previously selected retained custom artifact
+verna --ssh-host myserver server caddy rollback
+```
+
+Custom mode is layered on the same official package scaffolding and
+`caddy-api.service`. Verna applies the package's documented `dpkg-divert` and
+`update-alternatives` arrangement, stores artifacts by SHA-256 under
+`/usr/local/lib/verna/caddy/<sha256>/caddy`, and always pins the selected
+alternative in manual mode. Reinstalling the same artifact does not restart
+Caddy. The package and unattended updates continue maintaining support files
+and `/usr/bin/caddy.default`; they do not rebuild or replace the selected
+custom artifact.
+
+Before an activation, Verna reads the complete live `/config/` through the
+admin API and refuses to proceed if any `verna_*` route disagrees with
+`verna.json`. It retains the snapshot under
+`/usr/local/lib/verna/caddy/snapshots/`, then runs the candidate's `caddy
+validate` as the Caddy service user with the running service's environment.
+Validation can provision third-party modules and therefore may have
+plugin-specific side effects. After restart, the complete configuration
+(including administrator-owned routes) and the selected/running digests must
+match. Any restart, configuration, digest, or state-receipt failure
+automatically reselects the previous binary and reloads the saved snapshot if
+needed. If `--resume` cannot bring the admin API up, Verna restores the
+snapshot to the autosave path obtained from filtered `caddy environ` output
+and retries; the filter emits the path, not the service's other environment
+values.
+
+Rollback validates the retained binary against the current live config before
+switching. `server caddy rollback --force` bypasses only that pre-switch
+validation failure; snapshot and post-restart recovery checks still run.
+Lifecycle operations use a kernel-released remote `flock`, so concurrent
+install, adopt, upgrade, or rollback commands fail instead of overlapping.
+
+To return a custom installation to the official package binary while retaining
+the diversion for future safe package upgrades:
+
+```sh
+verna --ssh-host myserver server caddy install --source package
+```
+
+Custom adoption is deliberately narrow. An existing installation must already
+use the official package's `caddy-api.service`, the documented
+`/usr/bin/caddy.default` diversion, and `update-alternatives`, with the API
+healthy at `127.0.0.1:2019`:
+
+```sh
+verna --ssh-host myserver server caddy adopt --management custom
+```
+
+Verna imports the selected binary into its content-addressed store before
+recording ownership. Other custom units or storage layouts remain external
+until an administrator migrates them explicitly.
 
 ### Inspect Caddy lifecycle status
 

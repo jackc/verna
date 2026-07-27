@@ -237,6 +237,22 @@ func runOnServer(t *testing.T, command string) string {
 	return out
 }
 
+func downloadServerFile(t *testing.T, remotePath, localPath string) {
+	t.Helper()
+	client, err := sshConnect()
+	if err != nil {
+		t.Fatalf("connecting to download %s: %v", remotePath, err)
+	}
+	defer client.Close()
+	content, err := client.Run("cat -- " + fmt.Sprintf("%q", remotePath))
+	if err != nil {
+		t.Fatalf("downloading %s: %v", remotePath, err)
+	}
+	if err := os.WriteFile(localPath, []byte(content), 0o755); err != nil {
+		t.Fatalf("writing downloaded %s: %v", localPath, err)
+	}
+}
+
 // disableCaddyAutoHTTPS disables automatic HTTPS on all Caddy servers via the admin API.
 func disableCaddyAutoHTTPS(t *testing.T) {
 	t.Helper()
@@ -308,7 +324,9 @@ func cleanupServer() {
 	client.Run("systemctl disable --now caddy.service 2>/dev/null")
 	client.Run("systemctl stop caddy-api.service 2>/dev/null")
 	client.Run("systemctl stop caddy.service 2>/dev/null")
+	client.Run("if test \"$(dpkg-divert --truename /usr/bin/caddy 2>/dev/null)\" = /usr/bin/caddy.default; then update-alternatives --set caddy /usr/bin/caddy.default 2>/dev/null || true; update-alternatives --remove-all caddy 2>/dev/null || true; dpkg-divert --remove --rename --divert /usr/bin/caddy.default /usr/bin/caddy 2>/dev/null || true; fi")
 	client.Run("DEBIAN_FRONTEND=noninteractive apt-get purge -y caddy")
+	client.Run("rm -rf /usr/local/lib/verna/caddy")
 	client.Run("rm -f /usr/local/bin/caddy /etc/systemd/system/caddy.service")
 	client.Run("rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list /etc/apt/apt.conf.d/52verna-caddy")
 	client.Run("rm -rf /var/lib/caddy /var/log/caddy")
@@ -671,6 +689,89 @@ func TestFullLifecycle(t *testing.T) {
 		runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/verna_stale_itest)" = 404`)
 		runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/administrator_itest)" = 200`)
 		runOnServer(t, `curl -sf -X DELETE http://localhost:2019/id/administrator_itest`)
+	})
+	if t.Failed() {
+		return
+	}
+
+	// CaddyCustomLifecycle — use the package binary itself as a BYO artifact,
+	// then append harmless ELF trailing data to produce a second valid digest.
+	// This exercises content addressing, complete-config preservation, retained
+	// rollback, and the transition back to the package alternative.
+	t.Run("CaddyCustomLifecycle", func(t *testing.T) {
+		candidateOne := filepath.Join(tmpDir, "caddy-custom-one")
+		candidateTwo := filepath.Join(tmpDir, "caddy-custom-two")
+		downloadServerFile(t, "/usr/bin/caddy", candidateOne)
+		content, err := os.ReadFile(candidateOne)
+		if err != nil {
+			t.Fatalf("reading first custom candidate: %v", err)
+		}
+		if err := os.WriteFile(candidateTwo, append(content, 0), 0o755); err != nil {
+			t.Fatalf("writing second custom candidate: %v", err)
+		}
+
+		runOnServer(t, `curl -sf -X POST -H "Content-Type: application/json" -d '{"@id":"administrator_custom_itest","handle":[{"handler":"static_response","body":"preserve-me"}]}' http://localhost:2019/config/apps/http/servers/verna/routes`)
+
+		out := runVernaOK(t, "server", "caddy", "install",
+			"--source", "binary", "--binary", candidateOne)
+		if !strings.Contains(out, "Custom Caddy") || !strings.Contains(out, "installed") {
+			t.Fatalf("unexpected custom install output: %s", out)
+		}
+		runOnServer(t, `test "$(update-alternatives --query caddy | sed -n 's/^Status: //p')" = manual`)
+		runOnServer(t, `readlink -e /usr/bin/caddy | grep -Eq '^/usr/local/lib/verna/caddy/[0-9a-f]{64}/caddy$'`)
+
+		brokenCandidate := filepath.Join(tmpDir, "caddy-custom-drops-config")
+		brokenScript := `#!/bin/sh
+if [ "$1" = run ]; then
+	exec /usr/bin/caddy.default run --environ
+fi
+exec /usr/bin/caddy.default "$@"
+`
+		if err := os.WriteFile(brokenCandidate, []byte(brokenScript), 0o755); err != nil {
+			t.Fatalf("writing broken custom candidate: %v", err)
+		}
+		_, stderr := runVernaFail(t, "server", "caddy", "upgrade", "--binary", brokenCandidate)
+		if !strings.Contains(stderr, "live configuration differs") ||
+			!strings.Contains(stderr, "previous Caddy binary and configuration restored") {
+			t.Fatalf("custom config-loss upgrade did not recover transactionally:\n%s", stderr)
+		}
+		runOnServer(t, fmt.Sprintf(
+			`test "$(curl -s -o /dev/null -w '%%{http_code}' http://localhost:2019/id/verna_%s)" = 200`,
+			testAppName,
+		))
+		status := runVernaOK(t, "server", "caddy", "status")
+		if !strings.Contains(status, "desired binary digest differs from installed receipt") {
+			t.Fatalf("failed custom upgrade did not retain desired/installed drift:\n%s", status)
+		}
+
+		out = runVernaOK(t, "server", "caddy", "upgrade", "--binary", candidateTwo)
+		if !strings.Contains(out, "upgraded") {
+			t.Fatalf("unexpected custom upgrade output: %s", out)
+		}
+		out = runVernaOK(t, "server", "caddy", "rollback")
+		if !strings.Contains(out, "rolled back") {
+			t.Fatalf("unexpected custom rollback output: %s", out)
+		}
+
+		for _, routeID := range []string{"verna_" + testAppName, "administrator_custom_itest"} {
+			runOnServer(t, fmt.Sprintf(
+				`test "$(curl -s -o /dev/null -w '%%{http_code}' http://localhost:2019/id/%s)" = 200`,
+				routeID,
+			))
+		}
+		status = runVernaOK(t, "server", "caddy", "status")
+		if !strings.Contains(status, "Management:    custom") ||
+			!strings.Contains(status, "Drift:         none detected") {
+			t.Fatalf("unexpected custom lifecycle status:\n%s", status)
+		}
+
+		out = runVernaOK(t, "server", "caddy", "install", "--source", "package")
+		if !strings.Contains(out, "selected and running through caddy-api.service") {
+			t.Fatalf("unexpected package transition output: %s", out)
+		}
+		runOnServer(t, `test "$(readlink -e /usr/bin/caddy)" = /usr/bin/caddy.default`)
+		runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/administrator_custom_itest)" = 200`)
+		runOnServer(t, `curl -sf -X DELETE http://localhost:2019/id/administrator_custom_itest`)
 	})
 	if t.Failed() {
 		return

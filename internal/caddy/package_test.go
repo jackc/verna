@@ -335,6 +335,63 @@ func TestVerifyPackageBinaryOwnershipRejectsDiversionAndAlternative(t *testing.T
 	}
 }
 
+func TestPackageAlternativeTransitionRequiredDetectsInterruptedSwitch(t *testing.T) {
+	customPath := CustomStoreRoot + "/" + strings.Repeat("a", 64) + "/caddy"
+	runner := &fakePackageRemote{
+		outputs: map[string]string{
+			"dpkg-divert --truename /usr/bin/caddy": "/usr/bin/caddy.default\n",
+			"readlink -e -- /usr/bin/caddy":         customPath + "\n",
+		},
+		errors: map[string]error{},
+	}
+	required, err := PackageAlternativeTransitionRequired(runner)
+	if err != nil {
+		t.Fatalf("PackageAlternativeTransitionRequired failed: %v", err)
+	}
+	if !required {
+		t.Fatal("expected diverted custom selection to require transition resumption")
+	}
+
+	runner.outputs["readlink -e -- /usr/bin/caddy"] = "/usr/bin/caddy.default\n"
+	required, err = PackageAlternativeTransitionRequired(runner)
+	if err != nil {
+		t.Fatalf("completed package transition was rejected: %v", err)
+	}
+	if required {
+		t.Fatal("completed package transition was reported as pending")
+	}
+
+	runner.outputs["dpkg-divert --truename /usr/bin/caddy"] = "/usr/bin/caddy\n"
+	delete(runner.outputs, "readlink -e -- /usr/bin/caddy")
+	required, err = PackageAlternativeTransitionRequired(runner)
+	if err != nil {
+		t.Fatalf("undiverted package layout was rejected: %v", err)
+	}
+	if required {
+		t.Fatal("undiverted package layout was reported as a custom transition")
+	}
+}
+
+func TestValidatePackageAlternativeSelectionRejectsSelectedCustomBinary(t *testing.T) {
+	customPath := CustomStoreRoot + "/" + strings.Repeat("a", 64) + "/caddy"
+	runner := &fakePackageRemote{
+		outputs: map[string]string{
+			"dpkg-divert --truename /usr/bin/caddy": "/usr/bin/caddy.default\n",
+			"readlink -e -- /usr/bin/caddy":         customPath + "\n",
+		},
+		errors: map[string]error{},
+	}
+	if err := ValidatePackageAlternativeSelection(runner); err == nil ||
+		!strings.Contains(err.Error(), "official Caddy package alternative is not selected") {
+		t.Fatalf("expected custom selection rejection, got %v", err)
+	}
+
+	runner.outputs["readlink -e -- /usr/bin/caddy"] = "/usr/bin/caddy.default\n"
+	if err := ValidatePackageAlternativeSelection(runner); err != nil {
+		t.Fatalf("selected diverted package payload was rejected: %v", err)
+	}
+}
+
 func TestValidatePackageLifecycleRequiresActivatedUpdatePolicy(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	status := LifecycleStatus{

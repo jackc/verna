@@ -45,6 +45,7 @@ type CaddyState struct {
 type CaddyDesired struct {
 	Source                  string   `json:"source"`
 	CaddyVersion            string   `json:"caddy_version"`
+	BinarySHA256            string   `json:"binary_sha256,omitempty"`
 	Modules                 []string `json:"modules,omitempty"`
 	PackageAutomaticUpdates bool     `json:"package_automatic_updates"`
 }

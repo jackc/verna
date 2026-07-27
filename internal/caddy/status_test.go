@@ -220,6 +220,7 @@ func TestDetectLifecycleDriftAcrossModes(t *testing.T) {
 		Desired: &server.CaddyDesired{
 			Source:       server.CaddySourceBinary,
 			CaddyVersion: "v2.11.3",
+			BinarySHA256: strings.Repeat("d", 64),
 			Modules:      []string{"github.com/caddy-dns/cloudflare@v0.2.2"},
 		},
 		Installed: &server.CaddyInstalled{
@@ -238,6 +239,7 @@ func TestDetectLifecycleDriftAcrossModes(t *testing.T) {
 	})
 	for _, expected := range []string{
 		"resolved to v0.2.1",
+		"desired binary digest differs",
 		"selected binary digest differs",
 		"running binary digest differs",
 	} {

@@ -9,7 +9,7 @@ completed phases in PLAN.md.
 - [x] Phase 1: ownership discovery and read-only status
 - [x] Phase 2: route/state consistency and scoped sync
 - [x] Phase 3: official package foundation and automatic updates
-- [ ] Phases 4–5: transactional custom binary upgrade and rollback
+- [x] Phases 4–5: transactional custom binary upgrade and rollback
 - [ ] Phase 6: build manifest and hosted download API
 - [ ] Phase 7: online update checks
 - [ ] Phase 8: concurrency control
@@ -96,6 +96,7 @@ Two additions to `ServerState` (`internal/server/state.go:18`).
   "desired": {
     "source": "package|binary|download-api",
     "caddy_version": "stable|latest|vX.Y.Z",
+    "binary_sha256": "...",
     "modules": ["github.com/example/module@vX.Y.Z"],
     "package_automatic_updates": true
   },
@@ -619,9 +620,17 @@ on what they reveal.
   on Ubuntu 24.04 with `caddy-api.service` active left `caddy.service`
   disabled and activated the selected on-disk digest, so no Verna-owned
   post-invoke hook is needed.
-- Exact service-environment capture and snapshot recovery mechanism for
-  candidate validation and a failed `--resume`. The implementation must
-  preserve secrets and is proved by the Phase 4 failure-path integration test.
+- **Resolved in Phase 4:** candidate validation reads the running service's
+  NUL-delimited `/proc/<MainPID>/environ` inside a short-lived Bash process,
+  exports entries with shell builtins, and then drops to the service UID/GID
+  with `setpriv` before executing `caddy validate`. Secret values therefore do
+  not enter command arguments, logs, or state. Recovery first restarts the
+  previous alternative with `--resume`; if the complete live config differs,
+  it reloads the retained admin-API snapshot through `POST /load`. Before the
+  switch, Verna also runs the selected binary's `environ` command through a
+  remote filter which emits only `caddy.ConfigAutosavePath`. If `--resume`
+  cannot bring the admin API up at all, Verna installs the retained snapshot
+  at that discovered path and retries the previous binary.
 
 ## Testing notes
 
