@@ -58,10 +58,12 @@ Value quoting in `internal/server/env.go` targets systemd's env-file parser, whi
 ### Caddy lifecycle state
 `verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`; Verna continues to manage only its reserved `verna_*` routes through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records; app init immediately persists a newly bootstrapped server and its listeners before adding a route.
 
+`server caddy install --source package` owns the stock lifecycle. It installs the official stable Cloudsmith apt repository and package, selects the upstream `caddy-api.service`, and writes the additive `/etc/apt/apt.conf.d/52verna-caddy` policy that enables daily unattended updates and allows the Caddy origin. Existing external installations block install until explicit package adoption. Desired state is persisted before host mutation; the installed receipt is written only after package, service, admin API, selected/running digest, repository, scheduler, timer, and origin verification all pass. `server caddy upgrade` reapplies the current package candidate. The legacy `server install-caddy` static installer no longer exists.
+
 `server caddy sync` treats state as desired route configuration. It performs a full read/classification before mutation, refuses other-slot ambiguity, health-checks state-declared active deployments, and changes only exact expected route IDs. A missing server is bootstrapped only from a Verna-owned provenance record. Mutations use Caddy ETags with `If-Match` and bounded HTTP 412 retries. Stale reserved IDs are deleted only with explicit `--prune` confirmation.
 
 ### CLI
-Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy {status,sync}`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
+Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy {status,sync,install,adopt,upgrade}`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 
 ## Key Design Constraints
 

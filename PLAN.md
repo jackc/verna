@@ -8,6 +8,9 @@ Verna is a lightweight deployment tool for compiled web applications (Go, Rust, 
 
 **Module:** `github.com/jackc/verna`
 
+Follow-up Caddy lifecycle work is tracked in `PLAN-caddy.md`; its ownership,
+route synchronization, and official-package phases (1–3) are complete.
+
 ---
 
 ## Architecture
@@ -282,7 +285,7 @@ verna/
   cmd/
     verna/
       main.go              # cobra root command setup
-      server.go            # verna server init, server install-caddy
+      server.go            # verna server init/doctor, server caddy lifecycle
       app.go               # verna app init, app delete
       app_set.go           # verna app set
       env.go               # verna app env {list,get,set,unset}

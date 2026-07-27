@@ -272,6 +272,8 @@ func TestInspectPackagePeriodicDefaultsAndIntervals(t *testing.T) {
 APT::Periodic::Update-Package-Lists "2";
 APT::Periodic::Unattended-Upgrade "always";
 `,
+			`dpkg-query -W -f='${Status}\n' unattended-upgrades`:           "install ok installed\n",
+			"systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer": "enabled\nenabled\n",
 		},
 		errors: map[string]error{},
 	}
@@ -279,6 +281,30 @@ APT::Periodic::Unattended-Upgrade "always";
 	status := inspectPackage(runner)
 	if !status.SchedulerEnabled {
 		t.Fatal("expected missing global switch to default enabled and positive task intervals to be active")
+	}
+	if !status.UnattendedUpgradesInstalled || !status.TimersEnabled {
+		t.Fatalf("expected package and timers to be detected, got %#v", status)
+	}
+}
+
+func TestInspectPackageRequiresExactAllowedOrigin(t *testing.T) {
+	runner := &fakeCommandRunner{
+		outputs: map[string]string{
+			"apt-config dump": `
+Unattended-Upgrade::Allowed-Origins:: "example.com/cloudsmith/caddy/stable:any-version";
+`,
+		},
+		errors: map[string]error{},
+	}
+	if status := inspectPackage(runner); status.OriginAllowed {
+		t.Fatal("lookalike origin must not satisfy the Caddy update policy")
+	}
+
+	runner.outputs["apt-config dump"] = `
+Unattended-Upgrade::Allowed-Origins:: "cloudsmith/caddy/stable:any-version";
+`
+	if status := inspectPackage(runner); !status.OriginAllowed {
+		t.Fatal("expected exact Caddy stable origin to be allowed")
 	}
 }
 

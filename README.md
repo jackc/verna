@@ -84,15 +84,54 @@ Creates `/var/lib/verna/` and an empty `verna.json` on the server. This is a one
 
 ### Provide Caddy
 
-Caddy is required. You may install it via your package manager or manually or you may have verna install it:
+Caddy is required. On a fresh server, have Verna install the official stable
+Debian/Ubuntu package after `server init`:
 
 ```sh
-verna --ssh-host myserver server install-caddy
+verna --ssh-host myserver server caddy install --source package
 ```
 
-The existing `install-caddy` command is the legacy static installer while the package-backed lifecycle commands are being introduced. A Caddy installation without an explicit lifecycle record is considered `external`; Verna still manages its own application routes through the admin API, but lifecycle status will never imply ownership of that binary or service.
+Package mode installs the official Cloudsmith stable repository and its
+signing key, installs Caddy and `unattended-upgrades`, disables
+`caddy.service`, and enables the package-provided `caddy-api.service`. Verna
+does not write or replace either Caddy systemd unit.
 
-Caddy must expose its admin API at `127.0.0.1:2019` and should run with `--resume`, so configuration pushed through the API is persisted and restored on restart.
+Automatic package updates are part of package mode's contract. Verna writes
+the additive `/etc/apt/apt.conf.d/52verna-caddy` drop-in, enables daily package
+list refresh and unattended upgrades, adds
+`cloudsmith/caddy/stable:any-version` to the existing allowed origins, and
+enables Ubuntu's `apt-daily.timer` and `apt-daily-upgrade.timer`. This turns
+the host's unattended-upgrade scheduler on for all origins already allowed by
+the administrator or distribution, not only Caddy. The installer checks the
+effective `apt-config` output and runs `unattended-upgrade --dry-run --debug`
+before recording a successful installation receipt.
+
+An installation without an explicit lifecycle record is `external`. Verna
+continues to manage only its own routes through the admin API, but it never
+changes that installation's binary, packages, or units. Package installation
+therefore refuses if any Caddy binary, process, service, or package already
+exists. To adopt an existing official-package layout, first ensure that
+`caddy.service` is disabled and stopped, while `caddy-api.service` is active,
+executes `/usr/bin/caddy`, and exposes the admin API at
+`127.0.0.1:2019`, then run:
+
+```sh
+verna --ssh-host myserver server caddy adopt --management package
+```
+
+Adoption verifies that `/usr/bin/caddy` belongs to the `caddy` package before
+establishing ownership and configuring the same stable repository and update
+policy. Other external layouts must be migrated explicitly; importing only a
+binary would not preserve their service environment or certificate storage.
+
+To apply the repository's current candidate immediately:
+
+```sh
+verna --ssh-host myserver server caddy upgrade
+```
+
+Custom binary installation and transactional rollback are planned but are not
+available yet.
 
 ### Inspect Caddy lifecycle status
 
@@ -127,7 +166,12 @@ Route IDs beginning with `verna_` are reserved for Verna. Normal sync preserves 
 verna --ssh-host myserver server doctor
 ```
 
-Verifies that the server has all required prerequisites: systemd, Caddy running with its admin API, and curl. It also checks selected-versus-running Caddy binary drift and, for Verna-managed modes, the locally configured package repository and automatic-update policy. `doctor` is offline and does not query upstream releases.
+Verifies that the server has all required prerequisites: systemd, Caddy
+running with its admin API, and curl. It also checks
+selected-versus-running Caddy binary drift and, for Verna-managed modes, the
+installed package, active stable repository, `unattended-upgrades`, periodic
+configuration, apt timers, and allowed Caddy origin. `doctor` is offline and
+does not query upstream releases.
 
 ### Initialize an app
 

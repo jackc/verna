@@ -8,7 +8,7 @@ completed phases in PLAN.md.
 
 - [x] Phase 1: ownership discovery and read-only status
 - [x] Phase 2: route/state consistency and scoped sync
-- [ ] Phase 3: official package foundation and automatic updates
+- [x] Phase 3: official package foundation and automatic updates
 - [ ] Phases 4–5: transactional custom binary upgrade and rollback
 - [ ] Phase 6: build manifest and hosted download API
 - [ ] Phase 7: online update checks
@@ -614,10 +614,11 @@ on what they reveal.
 
 ## Open questions
 
-- Exact maintainer-script behavior when the official package is upgraded
-  while `caddy-api.service` rather than `caddy.service` is active. Phase 3
-  resolves this on a real Ubuntu host and installs the digest-gated post-invoke
-  fallback only if needed.
+- **Resolved in Phase 3:** the official package maintainer script runs
+  `try-restart` for both packaged units during an upgrade. A package reinstall
+  on Ubuntu 24.04 with `caddy-api.service` active left `caddy.service`
+  disabled and activated the selected on-disk digest, so no Verna-owned
+  post-invoke hook is needed.
 - Exact service-environment capture and snapshot recovery mechanism for
   candidate validation and a failed `--resume`. The implementation must
   preserve secrets and is proved by the Phase 4 failure-path integration test.

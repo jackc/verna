@@ -30,12 +30,16 @@ type BinaryStatus struct {
 }
 
 type PackageStatus struct {
-	Installed            bool
-	Version              string
-	Candidate            string
-	RepositoryConfigured bool
-	SchedulerEnabled     bool
-	OriginAllowed        bool
+	Installed                   bool
+	Version                     string
+	Candidate                   string
+	RepositoryConfigured        bool
+	UnattendedUpgradesInstalled bool
+	SchedulerEnabled            bool
+	TimersEnabled               bool
+	OriginAllowed               bool
+	CaddyfileServiceEnabled     bool
+	CaddyfileServiceActive      bool
 }
 
 type LifecycleStatus struct {
@@ -279,6 +283,9 @@ func inspectPackage(runner commandRunner) PackageStatus {
 			status.Version = fields[1]
 		}
 	}
+	if output, err := runner.Run(`dpkg-query -W -f='${Status}\n' unattended-upgrades`); err == nil {
+		status.UnattendedUpgradesInstalled = strings.TrimSpace(output) == "install ok installed"
+	}
 
 	if output, err := runner.Run("apt-cache policy caddy"); err == nil {
 		for _, line := range strings.Split(output, "\n") {
@@ -299,11 +306,22 @@ func inspectPackage(runner commandRunner) PackageStatus {
 		}
 	}
 	if output, err := runner.Run("apt-config dump"); err == nil {
-		status.SchedulerEnabled =
-			aptPeriodicValueEnabled(output, "APT::Periodic::Enable", true) &&
-				aptPeriodicValueEnabled(output, "APT::Periodic::Update-Package-Lists", false) &&
-				aptPeriodicValueEnabled(output, "APT::Periodic::Unattended-Upgrade", false)
-		status.OriginAllowed = strings.Contains(output, "cloudsmith/caddy/stable")
+		status.SchedulerEnabled = aptSchedulerEnabled(output)
+		status.OriginAllowed = aptConfigListContains(
+			output,
+			"Unattended-Upgrade::Allowed-Origins",
+			"cloudsmith/caddy/stable:any-version",
+		)
+	}
+	if output, err := runner.Run("systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer"); err == nil {
+		states := strings.Fields(output)
+		status.TimersEnabled = len(states) == 2 && states[0] == "enabled" && states[1] == "enabled"
+	}
+	if output, err := runner.Run("systemctl is-enabled caddy.service 2>/dev/null || true"); err == nil {
+		status.CaddyfileServiceEnabled = strings.TrimSpace(output) == "enabled"
+	}
+	if output, err := runner.Run("systemctl is-active caddy.service 2>/dev/null || true"); err == nil {
+		status.CaddyfileServiceActive = strings.TrimSpace(output) == "active"
 	}
 	return status
 }
@@ -452,9 +470,21 @@ func DetectLifecycleDrift(state *server.CaddyState, observed LifecycleStatus) []
 		if !observed.Package.RepositoryConfigured {
 			drift = append(drift, "official Caddy stable package repository is not configured")
 		}
+		if observed.Package.CaddyfileServiceEnabled {
+			drift = append(drift, "caddy.service is enabled alongside caddy-api.service")
+		}
+		if observed.Package.CaddyfileServiceActive {
+			drift = append(drift, "caddy.service is active alongside caddy-api.service")
+		}
 		if state.Desired != nil && state.Desired.PackageAutomaticUpdates {
+			if !observed.Package.UnattendedUpgradesInstalled {
+				drift = append(drift, "unattended-upgrades is not installed")
+			}
 			if !observed.Package.SchedulerEnabled {
 				drift = append(drift, "periodic unattended upgrades are not enabled")
+			}
+			if !observed.Package.TimersEnabled {
+				drift = append(drift, "apt periodic timers are not enabled")
 			}
 			if !observed.Package.OriginAllowed {
 				drift = append(drift, "Caddy package origin is not allowed for unattended upgrades")

@@ -2,8 +2,9 @@
 //
 // # Prerequisites
 //
-// Ubuntu server with systemd and Caddy installed (admin API on localhost:2019).
-// The server does NOT need to be publicly routable — only SSH access is required.
+// Fresh Ubuntu 24.04 server with systemd. Verna installs Caddy through its
+// official package repository. The server does NOT need to be publicly
+// routable — only SSH access is required.
 //
 // # Setup
 //
@@ -20,16 +21,18 @@
 //
 // If your SSH agent has a key for the test server:
 //
-//	VERNA_TEST_SSH_HOST=<ip> go test -v -timeout 300s ./integration_test/
+//	VERNA_TEST_SSH_HOST=<ip> go test -v -timeout 600s ./integration_test/
 //
 // Or with an explicit key file:
 //
-//	VERNA_TEST_SSH_HOST=<ip> VERNA_TEST_SSH_KEY_FILE=~/.ssh/verna-test go test -v -timeout 300s ./integration_test/
+//	VERNA_TEST_SSH_HOST=<ip> VERNA_TEST_SSH_KEY_FILE=~/.ssh/verna-test go test -v -timeout 600s ./integration_test/
 package integration_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -250,15 +253,18 @@ func disableCaddyAutoHTTPS(t *testing.T) {
 		return
 	}
 
-	// Parse server names from the JSON keys. Simple approach: use the Caddy API
-	// to set automatic_https on each known server.
-	// We know the server is likely named "verna" after server init.
-	for _, name := range []string{"verna"} {
-		if strings.Contains(out, `"`+name+`"`) || strings.Contains(out, `"`+name+`":`) {
-			client.Run(fmt.Sprintf(
-				`curl -sf -X PUT -H "Content-Type: application/json" -d '{"disable": true}' http://localhost:2019/config/apps/http/servers/%s/automatic_https`,
-				name,
-			))
+	var servers map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &servers); err != nil {
+		t.Fatalf("parsing Caddy server map: %v\n%s", err, out)
+	}
+	for name := range servers {
+		endpoint := "http://localhost:2019/config/apps/http/servers/" +
+			url.PathEscape(name) + "/automatic_https"
+		if _, err := client.Run(fmt.Sprintf(
+			`curl -sf -X PUT -H "Content-Type: application/json" -d '{"disable": true}' %q`,
+			endpoint,
+		)); err != nil {
+			t.Fatalf("disabling automatic HTTPS on Caddy server %q: %v", name, err)
 		}
 	}
 }
@@ -295,6 +301,18 @@ func cleanupServer() {
 
 	// Remove entire verna directory to return to virgin state.
 	client.Run(fmt.Sprintf("rm -rf %s", vernaRootDir))
+
+	// Remove the Caddy package lifecycle installed by this suite. The marker
+	// file check above makes the target an explicitly disposable test host.
+	client.Run("systemctl disable --now caddy-api.service 2>/dev/null")
+	client.Run("systemctl disable --now caddy.service 2>/dev/null")
+	client.Run("systemctl stop caddy-api.service 2>/dev/null")
+	client.Run("systemctl stop caddy.service 2>/dev/null")
+	client.Run("DEBIAN_FRONTEND=noninteractive apt-get purge -y caddy")
+	client.Run("rm -f /usr/local/bin/caddy /etc/systemd/system/caddy.service")
+	client.Run("rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list /etc/apt/apt.conf.d/52verna-caddy")
+	client.Run("rm -rf /var/lib/caddy /var/log/caddy")
+	client.Run("systemctl daemon-reload")
 }
 
 func TestFullLifecycle(t *testing.T) {
@@ -311,11 +329,77 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
-	// ServerInstallCaddy
+	// External Caddy preservation: even a selected binary that is not running
+	// must block package installation until explicit adoption.
+	t.Run("ExternalCaddyPreservation", func(t *testing.T) {
+		runOnServer(t, "install -m 0755 /bin/true /usr/local/bin/caddy")
+		before := strings.TrimSpace(runOnServer(t, "sha256sum /usr/local/bin/caddy"))
+		_, stderr := runVernaFail(t, "server", "caddy", "install", "--source", "package")
+		if !strings.Contains(stderr, "externally managed") {
+			t.Fatalf("expected external ownership refusal, got: %s", stderr)
+		}
+		after := strings.TrimSpace(runOnServer(t, "sha256sum /usr/local/bin/caddy"))
+		if before != after {
+			t.Fatalf("external binary changed: before=%q after=%q", before, after)
+		}
+		runOnServer(t, "test \"$(dpkg-query -W -f='${Status}' caddy 2>/dev/null || true)\" != 'install ok installed'")
+		runOnServer(t, "rm -f /usr/local/bin/caddy")
+	})
+	if t.Failed() {
+		return
+	}
+
+	// ServerCaddyInstall
 	t.Run("ServerInstallCaddy", func(t *testing.T) {
-		out := runVernaOK(t, "server", "install-caddy")
-		if !strings.Contains(out, "installed and running") && !strings.Contains(out, "admin API") {
+		out := runVernaOK(t, "server", "caddy", "install", "--source", "package")
+		if !strings.Contains(out, "installed and running through caddy-api.service") {
 			t.Fatalf("unexpected output: %s", out)
+		}
+		runOnServer(t, "systemctl is-enabled --quiet caddy-api.service")
+		runOnServer(t, "systemctl is-active --quiet caddy-api.service")
+		runOnServer(t, "! systemctl is-enabled --quiet caddy.service")
+		runOnServer(t, "! systemctl is-active --quiet caddy.service")
+		runOnServer(t, "test -f /etc/apt/apt.conf.d/52verna-caddy")
+		runOnServer(t, "test \"$(systemctl is-enabled apt-daily.timer)\" = enabled")
+		runOnServer(t, "test \"$(systemctl is-enabled apt-daily-upgrade.timer)\" = enabled")
+
+		status := runVernaOK(t, "server", "caddy", "status")
+		for _, expected := range []string{
+			"Management:    package",
+			"Source:        package",
+			"Service:       caddy-api.service",
+			"Package repo:  yes",
+			"package=yes, scheduler=yes, timers=yes, caddy-origin=yes",
+			"Drift:         none detected",
+		} {
+			if !strings.Contains(status, expected) {
+				t.Fatalf("package status missing %q:\n%s", expected, status)
+			}
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// The official package's upgrade maintainer script must restart the active
+	// API unit and leave the Caddyfile-oriented unit disabled.
+	t.Run("CaddyPackageUpdateActivation", func(t *testing.T) {
+		runOnServer(t, "DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y caddy")
+		runOnServer(t, "systemctl is-enabled --quiet caddy-api.service")
+		runOnServer(t, "systemctl is-active --quiet caddy-api.service")
+		runOnServer(t, "! systemctl is-enabled --quiet caddy.service")
+		runOnServer(t, "! systemctl is-active --quiet caddy.service")
+		runOnServer(t, `pid="$(systemctl show --property=MainPID --value caddy-api.service)"; test "$(sha256sum /usr/bin/caddy | cut -d' ' -f1)" = "$(sha256sum /proc/"$pid"/exe | cut -d' ' -f1)"`)
+		runOnServer(t, "curl -sf http://127.0.0.1:2019/config/ >/dev/null")
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("CaddyPackageUpgrade", func(t *testing.T) {
+		out := runVernaOK(t, "server", "caddy", "upgrade")
+		if !strings.Contains(out, "upgraded and running through caddy-api.service") {
+			t.Fatalf("unexpected package upgrade output: %s", out)
 		}
 	})
 	if t.Failed() {

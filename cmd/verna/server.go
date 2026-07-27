@@ -115,142 +115,6 @@ func newServerInitCmd() *cobra.Command {
 	}
 }
 
-func newServerInstallCaddyCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "install-caddy",
-		Short: "Install Caddy on the server",
-		Long:  "Downloads the latest Caddy release from GitHub, installs it, creates a systemd unit, and verifies the admin API is responding.",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
-			if err != nil {
-				return err
-			}
-			defer client.Close()
-
-			// Detect server architecture.
-			fmt.Print("Detecting server architecture... ")
-			archOutput, err := client.Run("uname -m")
-			if err != nil {
-				return fmt.Errorf("detecting architecture: %w", err)
-			}
-			archRaw := strings.TrimSpace(archOutput)
-			var arch string
-			switch archRaw {
-			case "x86_64":
-				arch = "amd64"
-			case "aarch64":
-				arch = "arm64"
-			default:
-				return fmt.Errorf("unsupported architecture: %s", archRaw)
-			}
-			fmt.Println(arch)
-
-			// Get latest Caddy version from GitHub.
-			fmt.Print("Fetching latest Caddy version... ")
-			versionOutput, err := client.Run(`curl -sI https://github.com/caddyserver/caddy/releases/latest | grep -i ^location: | sed 's/.*tag\///' | tr -d '\r\n'`)
-			if err != nil {
-				return fmt.Errorf("fetching latest caddy version: %w", err)
-			}
-			version := strings.TrimSpace(versionOutput)
-			if version == "" || !strings.HasPrefix(version, "v") {
-				return fmt.Errorf("could not determine latest Caddy version (got %q)", version)
-			}
-			fmt.Println(version)
-
-			// Download Caddy.
-			versionNum := strings.TrimPrefix(version, "v")
-			url := fmt.Sprintf("https://github.com/caddyserver/caddy/releases/download/%s/caddy_%s_linux_%s.tar.gz", version, versionNum, arch)
-			fmt.Printf("Downloading caddy %s for linux/%s...\n", version, arch)
-			if _, err := client.Run(fmt.Sprintf("curl -sfL -o /tmp/caddy.tar.gz %q", url)); err != nil {
-				return fmt.Errorf("downloading caddy: %w", err)
-			}
-
-			// Extract and install.
-			fmt.Println("Installing caddy to /usr/local/bin/caddy...")
-			if _, err := client.Run("tar -xzf /tmp/caddy.tar.gz -C /tmp caddy"); err != nil {
-				return fmt.Errorf("extracting caddy: %w", err)
-			}
-			if _, err := client.Run("mv /tmp/caddy /usr/local/bin/caddy"); err != nil {
-				return fmt.Errorf("installing caddy binary: %w", err)
-			}
-			if _, err := client.Run("chmod +x /usr/local/bin/caddy"); err != nil {
-				return fmt.Errorf("setting caddy permissions: %w", err)
-			}
-			if _, err := client.Run("rm -f /tmp/caddy.tar.gz"); err != nil {
-				return fmt.Errorf("cleaning up tarball: %w", err)
-			}
-
-			// Create caddy system user.
-			fmt.Println("Creating caddy system user...")
-			// useradd returns exit code 9 if user already exists, which is fine.
-			if _, err := client.Run("id caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy"); err != nil {
-				return fmt.Errorf("creating caddy user: %w", err)
-			}
-			if _, err := client.Run("mkdir -p /var/lib/caddy && chown caddy:caddy /var/lib/caddy"); err != nil {
-				return fmt.Errorf("setting up caddy home directory: %w", err)
-			}
-
-			// Create systemd unit.
-			fmt.Println("Creating systemd unit...")
-			unit := `[Unit]
-Description=Caddy
-After=network.target network-online.target
-Requires=network-online.target
-
-[Service]
-Type=notify
-User=caddy
-Group=caddy
-ExecStart=/usr/local/bin/caddy run --resume
-ExecReload=/usr/local/bin/caddy reload
-TimeoutStopSec=5s
-LimitNOFILE=1048576
-LimitNPROC=512
-PrivateTmp=true
-ProtectSystem=full
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-
-[Install]
-WantedBy=multi-user.target
-`
-			writeUnitCmd := `cat <<'UNIT_EOF' | tee /etc/systemd/system/caddy.service > /dev/null
-` + unit + `UNIT_EOF`
-			if _, err := client.Run(writeUnitCmd); err != nil {
-				return fmt.Errorf("writing systemd unit: %w", err)
-			}
-
-			// Enable and start.
-			fmt.Println("Enabling and starting caddy...")
-			if _, err := client.Run("systemctl daemon-reload"); err != nil {
-				return fmt.Errorf("reloading systemd: %w", err)
-			}
-			if _, err := client.Run("systemctl enable caddy"); err != nil {
-				return fmt.Errorf("enabling caddy: %w", err)
-			}
-			if _, err := client.Run("systemctl restart caddy"); err != nil {
-				return fmt.Errorf("starting caddy: %w", err)
-			}
-
-			// Verify admin API is responding.
-			fmt.Print("Waiting for Caddy admin API... ")
-			var pingErr error
-			for i := 0; i < 5; i++ {
-				if pingErr = caddy.PingAdminAPI(client); pingErr == nil {
-					break
-				}
-				time.Sleep(1 * time.Second)
-			}
-			if pingErr != nil {
-				return fmt.Errorf("caddy admin API not responding on localhost:2019 after 5 seconds")
-			}
-			fmt.Println("ok")
-
-			fmt.Printf("\nCaddy %s installed and running (admin API responding on localhost:2019)\n", version)
-			return nil
-		},
-	}
-}
-
 func newServerDoctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
@@ -303,7 +167,215 @@ func newServerCaddyCmd() *cobra.Command {
 	}
 	cmd.AddCommand(newServerCaddyStatusCmd())
 	cmd.AddCommand(newServerCaddySyncCmd())
+	cmd.AddCommand(newServerCaddyInstallCmd())
+	cmd.AddCommand(newServerCaddyAdoptCmd())
+	cmd.AddCommand(newServerCaddyUpgradeCmd())
 	return cmd
+}
+
+func newServerCaddyInstallCmd() *cobra.Command {
+	var source string
+
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install a Verna-managed Caddy",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if source == "" {
+				return fmt.Errorf("--source is required")
+			}
+			if source != server.CaddySourcePackage {
+				return fmt.Errorf("Caddy source %q is not supported; use --source package", source)
+			}
+
+			client, err := connectToServer()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			state, err := server.ReadState(client, defaultRootDir)
+			if err != nil {
+				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
+			}
+
+			observed := caddy.InspectLifecycle(client, state.Caddy)
+			if err := caddy.ValidateFreshPackageInstall(state.Caddy, observed); err != nil {
+				return err
+			}
+			preventCaddyfileServiceStart := caddy.PackageBootstrapMaskRequired(observed)
+
+			setPackageDesiredState(state)
+			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+				return fmt.Errorf("recording desired Caddy package state: %w", err)
+			}
+
+			fmt.Println("Package mode enables Ubuntu's daily unattended-upgrade scheduler for configured origins and Caddy.")
+			if err := caddy.ReconcilePackageFoundation(client, caddy.PackageFoundationOptions{
+				PreventCaddyfileServiceStart: preventCaddyfileServiceStart,
+			}, func(message string) {
+				fmt.Println(message)
+			}); err != nil {
+				return err
+			}
+
+			return verifyAndRecordPackageInstall(client, state, "installed")
+		},
+	}
+	cmd.Flags().StringVar(&source, "source", "", "Caddy source (package)")
+	return cmd
+}
+
+func newServerCaddyAdoptCmd() *cobra.Command {
+	var management string
+	var serviceName string
+
+	cmd := &cobra.Command{
+		Use:   "adopt",
+		Short: "Adopt an existing Caddy installation explicitly",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if management == "" {
+				return fmt.Errorf("--management is required")
+			}
+			if management != server.CaddyManagementPackage {
+				return fmt.Errorf("Caddy management mode %q is not supported for adoption; use --management package", management)
+			}
+			if serviceName != caddy.PackageServiceName {
+				return fmt.Errorf("package-managed Caddy must use %s", caddy.PackageServiceName)
+			}
+
+			client, err := connectToServer()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			state, err := server.ReadState(client, defaultRootDir)
+			if err != nil {
+				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
+			}
+			currentManagement := server.CaddyManagementExternal
+			if state.Caddy != nil && state.Caddy.Management != "" {
+				currentManagement = state.Caddy.Management
+			}
+			if currentManagement != server.CaddyManagementExternal {
+				return fmt.Errorf("Caddy is already managed as %s", currentManagement)
+			}
+
+			adoptionState := &server.CaddyState{
+				Management: server.CaddyManagementPackage,
+				Service:    caddy.PackageServiceName,
+			}
+			observed := caddy.InspectLifecycle(client, adoptionState)
+			if err := caddy.VerifyPackageBinaryOwnership(client); err != nil {
+				return err
+			}
+			if err := caddy.ValidatePackageAdoption(observed); err != nil {
+				return err
+			}
+
+			setPackageDesiredState(state)
+			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+				return fmt.Errorf("recording adopted Caddy package state: %w", err)
+			}
+
+			fmt.Println("Adopting the official Caddy package and enabling its unattended-update policy...")
+			fmt.Println("Package mode enables Ubuntu's daily unattended-upgrade scheduler for configured origins and Caddy.")
+			if err := caddy.ReconcilePackageFoundation(client, caddy.PackageFoundationOptions{}, func(message string) {
+				fmt.Println(message)
+			}); err != nil {
+				return err
+			}
+
+			return verifyAndRecordPackageInstall(client, state, "adopted")
+		},
+	}
+	cmd.Flags().StringVar(&management, "management", "", "management mode (package)")
+	cmd.Flags().StringVar(&serviceName, "service", caddy.PackageServiceName, "systemd service unit")
+	return cmd
+}
+
+func newServerCaddyUpgradeCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "upgrade",
+		Short: "Apply the current package candidate to package-managed Caddy",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := connectToServer()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			state, err := server.ReadState(client, defaultRootDir)
+			if err != nil {
+				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
+			}
+			if state.Caddy == nil || state.Caddy.Management != server.CaddyManagementPackage ||
+				state.Caddy.Desired == nil || state.Caddy.Desired.Source != server.CaddySourcePackage {
+				return fmt.Errorf("Caddy upgrade is currently supported only for package-managed installations")
+			}
+
+			fmt.Println("Refreshing the official repository and applying the current Caddy package candidate...")
+			if err := caddy.ReconcilePackageFoundation(client, caddy.PackageFoundationOptions{}, func(message string) {
+				fmt.Println(message)
+			}); err != nil {
+				return err
+			}
+			return verifyAndRecordPackageInstall(client, state, "upgraded")
+		},
+	}
+}
+
+func setPackageDesiredState(state *server.ServerState) {
+	var installed *server.CaddyInstalled
+	if state.Caddy != nil && state.Caddy.Management == server.CaddyManagementPackage {
+		installed = state.Caddy.Installed
+	}
+	state.Caddy = &server.CaddyState{
+		Management: server.CaddyManagementPackage,
+		Service:    caddy.PackageServiceName,
+		Desired: &server.CaddyDesired{
+			Source:                  server.CaddySourcePackage,
+			CaddyVersion:            "stable",
+			PackageAutomaticUpdates: true,
+		},
+		Installed: installed,
+	}
+}
+
+func verifyAndRecordPackageInstall(client *ssh.Client, state *server.ServerState, action string) error {
+	var status caddy.LifecycleStatus
+	for attempt := 0; attempt < 6; attempt++ {
+		status = caddy.InspectLifecycle(client, state.Caddy)
+		if status.AdminAPIHealthy && status.ServiceActiveState == "active" {
+			break
+		}
+		if attempt < 5 {
+			time.Sleep(time.Second)
+		}
+	}
+	if err := caddy.ValidatePackageLifecycle(status); err != nil {
+		return err
+	}
+
+	meta := newStateMetadata()
+	state.Caddy.Installed = &server.CaddyInstalled{
+		CaddyVersion:    status.Selected.Version,
+		PackageVersion:  status.Package.Version,
+		ResolvedModules: append([]server.CaddyModule(nil), status.Selected.Modules...),
+		BinarySHA256:    status.Selected.SHA256,
+		InstalledAt:     time.Now().UTC().Format(time.RFC3339),
+		InstalledBy:     &meta,
+	}
+	if err := server.WriteState(client, defaultRootDir, state, meta); err != nil {
+		return fmt.Errorf("recording successful Caddy package installation: %w", err)
+	}
+
+	fmt.Printf("Caddy %s %s and running through %s (package %s).\n",
+		status.Selected.Version, action, caddy.PackageServiceName, status.Package.Version)
+	return nil
 }
 
 func newServerCaddyStatusCmd() *cobra.Command {
@@ -501,9 +573,21 @@ func caddyDoctorResults(client *ssh.Client, state *server.CaddyState) []checkRes
 		if !status.Package.RepositoryConfigured {
 			problems = append(problems, "stable package repository is not configured")
 		}
+		if status.Package.CaddyfileServiceEnabled {
+			problems = append(problems, "caddy.service is still enabled")
+		}
+		if status.Package.CaddyfileServiceActive {
+			problems = append(problems, "caddy.service is still active")
+		}
 		if state != nil && state.Desired != nil && state.Desired.PackageAutomaticUpdates {
+			if !status.Package.UnattendedUpgradesInstalled {
+				problems = append(problems, "unattended-upgrades is not installed")
+			}
 			if !status.Package.SchedulerEnabled {
 				problems = append(problems, "periodic unattended upgrades are not enabled")
+			}
+			if !status.Package.TimersEnabled {
+				problems = append(problems, "apt periodic timers are not enabled")
 			}
 			if !status.Package.OriginAllowed {
 				problems = append(problems, "Caddy package origin is not allowed for unattended upgrades")
@@ -556,7 +640,17 @@ func printCaddyLifecycleStatus(status caddy.LifecycleStatus) {
 		fmt.Printf("  Package:       not installed (candidate: %s)\n", valueOr(status.Package.Candidate, "unavailable"))
 	}
 	fmt.Printf("  Package repo:  %s\n", yesNo(status.Package.RepositoryConfigured))
-	fmt.Printf("  Auto updates:  scheduler=%s, caddy-origin=%s\n", yesNo(status.Package.SchedulerEnabled), yesNo(status.Package.OriginAllowed))
+	fmt.Printf("  Package units: api=%s, caddyfile-enabled=%s, caddyfile-active=%s\n",
+		valueOrEmpty(status.ServiceActiveState),
+		yesNo(status.Package.CaddyfileServiceEnabled),
+		yesNo(status.Package.CaddyfileServiceActive),
+	)
+	fmt.Printf("  Auto updates:  package=%s, scheduler=%s, timers=%s, caddy-origin=%s\n",
+		yesNo(status.Package.UnattendedUpgradesInstalled),
+		yesNo(status.Package.SchedulerEnabled),
+		yesNo(status.Package.TimersEnabled),
+		yesNo(status.Package.OriginAllowed),
+	)
 
 	if len(status.InspectionErrors) > 0 {
 		fmt.Println("  Inspection limitations:")
