@@ -50,6 +50,7 @@ func main() {
 	serverCmd.AddCommand(newServerInitCmd())
 	serverCmd.AddCommand(newServerInstallCaddyCmd())
 	serverCmd.AddCommand(newServerDoctorCmd())
+	serverCmd.AddCommand(newServerCaddyCmd())
 
 	appCmd := newAppCmd()
 	appCmd.AddCommand(newAppInitCmd())

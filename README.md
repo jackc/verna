@@ -55,7 +55,9 @@ All app configuration (domains, env vars, health check settings, ports) lives on
 
 ### Server state
 
-The server state file `/var/lib/verna/verna.json` tracks all app configuration and deployment state.
+The server state file `/var/lib/verna/verna.json` tracks all app configuration and deployment state. It also records Caddy lifecycle ownership (`external`, `package`, or `custom`), the desired installation, the receipt from the last successful installation, and whether Verna created each Caddy HTTP server.
+
+State files created before Caddy ownership tracking are migrated conservatively: the Caddy installation and any already-referenced HTTP servers are treated as externally managed. Reading status never changes this state.
 
 Port pairs are auto-assigned during `app init`. Environment variables are managed via `verna app env set` and written to each slot's `.verna/env/runtime.env` automatically.
 
@@ -69,17 +71,9 @@ Your application must:
 
 ## Usage
 
-### Install Caddy
-
-Caddy is required. You may install it via your package manager or manually or you may have verna install it:
-
-```sh
-verna --ssh-host myserver server install-caddy
-```
-
-Downloads the latest Caddy release from GitHub, installs it to `/usr/local/bin`, creates a `caddy` system user, sets up a systemd unit, and verifies the admin API is responding on `localhost:2019`. Caddy is configured to run with `--resume`, so configuration pushed via the admin API is automatically persisted and restored on restart.
-
 ### Initialize the server
+
+This must be the first server operation so Verna has somewhere to persist server-wide ownership and installation receipts:
 
 ```sh
 verna --ssh-host myserver server init
@@ -87,13 +81,33 @@ verna --ssh-host myserver server init
 
 Creates `/var/lib/verna/` and an empty `verna.json` on the server. This is a one-time setup step.
 
+### Provide Caddy
+
+Caddy is required. You may install it via your package manager or manually or you may have verna install it:
+
+```sh
+verna --ssh-host myserver server install-caddy
+```
+
+The existing `install-caddy` command is the legacy static installer while the package-backed lifecycle commands are being introduced. A Caddy installation without an explicit lifecycle record is considered `external`; Verna still manages its own application routes through the admin API, but lifecycle status will never imply ownership of that binary or service.
+
+Caddy must expose its admin API at `127.0.0.1:2019` and should run with `--resume`, so configuration pushed through the API is persisted and restored on restart.
+
+### Inspect Caddy lifecycle status
+
+```sh
+verna --ssh-host myserver server caddy status
+```
+
+Reports the configured management mode, source and service, the resolved `ExecStart` binary, selected and running versions and SHA-256 digests, non-standard modules, admin API health, local package/update configuration, and drift between desired state, the last successful installation receipt, and the live host. If an older external state has no configured service, Verna attempts read-only discovery from the process listening on the admin endpoint.
+
 ### Check server prerequisites
 
 ```sh
 verna --ssh-host myserver server doctor
 ```
 
-Verifies that the server has all required prerequisites: systemd, Caddy running with admin API, and curl.
+Verifies that the server has all required prerequisites: systemd, Caddy running with its admin API, and curl. It also checks selected-versus-running Caddy binary drift and, for Verna-managed modes, the locally configured package repository and automatic-update policy. `doctor` is offline and does not query upstream releases.
 
 ### Initialize an app
 

@@ -15,6 +15,12 @@ func TestNewServerState(t *testing.T) {
 	if len(state.Apps) != 0 {
 		t.Errorf("expected empty Apps, got %d", len(state.Apps))
 	}
+	if state.Caddy == nil || state.Caddy.Management != CaddyManagementExternal {
+		t.Fatalf("expected new state to conservatively use external Caddy management, got %#v", state.Caddy)
+	}
+	if state.CaddyServers == nil {
+		t.Fatal("expected CaddyServers to be initialized")
+	}
 }
 
 func TestMarshalParseRoundTrip(t *testing.T) {
@@ -116,6 +122,86 @@ func TestParseNullApps(t *testing.T) {
 	}
 	if state.Apps == nil {
 		t.Fatal("expected Apps to be initialized even when null in JSON")
+	}
+}
+
+func TestParseMigratesMissingCaddyOwnership(t *testing.T) {
+	data := []byte(`{
+		"next_port": 18003,
+		"apps": {
+			"legacy": {
+				"caddy_server": "public",
+				"slots": {}
+			}
+		}
+	}`)
+	state, err := Parse(data)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	if state.Caddy == nil || state.Caddy.Management != CaddyManagementExternal {
+		t.Fatalf("expected missing Caddy lifecycle state to migrate to external, got %#v", state.Caddy)
+	}
+	serverState, ok := state.CaddyServers["public"]
+	if !ok {
+		t.Fatal("expected referenced legacy Caddy server to gain provenance")
+	}
+	if serverState.CreatedByVerna {
+		t.Fatal("expected referenced legacy Caddy server to be treated as externally created")
+	}
+	if serverState.Bootstrap != nil {
+		t.Fatalf("expected no guessed bootstrap for legacy server, got %#v", serverState.Bootstrap)
+	}
+}
+
+func TestCaddyStateRoundTrip(t *testing.T) {
+	state := NewServerState()
+	state.Caddy = &CaddyState{
+		Management: CaddyManagementCustom,
+		Service:    "caddy-api.service",
+		Desired: &CaddyDesired{
+			Source:                  CaddySourceBinary,
+			CaddyVersion:            "v2.10.2",
+			Modules:                 []string{"github.com/caddy-dns/cloudflare@v0.2.2"},
+			PackageAutomaticUpdates: true,
+		},
+		Installed: &CaddyInstalled{
+			CaddyVersion:   "v2.10.2",
+			PackageVersion: "2.10.2",
+			ResolvedModules: []CaddyModule{{
+				ModuleName: "dns.providers.cloudflare",
+				Package:    "github.com/caddy-dns/cloudflare",
+				Version:    "v0.2.2",
+			}},
+			BinarySHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			InstalledAt:  "2026-07-27T12:00:00Z",
+			InstalledBy:  &StateMetadata{Verna: "v0.1.0", Username: "operator"},
+		},
+	}
+	state.CaddyServers["verna"] = &CaddyServerState{
+		CreatedByVerna: true,
+		Bootstrap:      &CaddyServerBootstrap{Listen: []string{":80", ":443"}},
+	}
+
+	data, err := Marshal(state)
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	parsed, err := Parse(data)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	if parsed.Caddy.Management != CaddyManagementCustom {
+		t.Fatalf("expected custom management, got %q", parsed.Caddy.Management)
+	}
+	if parsed.Caddy.Installed == nil || len(parsed.Caddy.Installed.ResolvedModules) != 1 {
+		t.Fatalf("installed receipt was not preserved: %#v", parsed.Caddy.Installed)
+	}
+	if got := parsed.CaddyServers["verna"]; got == nil || !got.CreatedByVerna ||
+		got.Bootstrap == nil || len(got.Bootstrap.Listen) != 2 {
+		t.Fatalf("Caddy server provenance was not preserved: %#v", got)
 	}
 }
 

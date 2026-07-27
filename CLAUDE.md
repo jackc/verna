@@ -55,8 +55,11 @@ Users extend/override the unit via a drop-in (`app config set --systemd-dropin-p
 
 Value quoting in `internal/server/env.go` targets systemd's env-file parser, which keeps the backslash of any escape it doesn't recognize — so `%q`-style escaping would deliver a literal `\t`. Only systemd's own specials (`"`, `\`, `` ` ``, `$`) are backslash-escaped; everything else, tabs and control characters included, is written literally inside double quotes. Whether a value is quoted at all is decided by an allowlist (`envValueSafe`), so characters inert to systemd but not to a shell sourcing the file are still quoted.
 
+### Caddy lifecycle state
+`verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`; Verna continues to manage only its `verna_*` routes through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records; app init immediately persists a newly bootstrapped server and its listeners before adding a route.
+
 ### CLI
-Built with `github.com/spf13/cobra`. Commands: `server init`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
+Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy status`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
 
 ## Key Design Constraints
 

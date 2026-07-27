@@ -165,7 +165,6 @@ func newAppInitCmd() *cobra.Command {
 			// Allocate ports.
 			bluePort := state.NextPort
 			greenPort := state.NextPort + 1
-			state.NextPort += 2
 
 			systemUser := appName
 
@@ -216,9 +215,34 @@ func newAppInitCmd() *cobra.Command {
 
 			// Configure Caddy route.
 			fmt.Println("Configuring Caddy route...")
-			serverName, err := caddy.ResolveCaddyServer(client, caddyServer)
+			serverName, serverCreated, err := caddy.ResolveCaddyServer(client, caddyServer)
 			if err != nil {
 				return fmt.Errorf("resolving Caddy server: %w", err)
+			}
+			if state.CaddyServers == nil {
+				state.CaddyServers = make(map[string]*server.CaddyServerState)
+			}
+			if serverCreated {
+				bootstrap := caddy.DefaultServerBootstrap()
+				state.CaddyServers[serverName] = &server.CaddyServerState{
+					CreatedByVerna: true,
+					Bootstrap: &server.CaddyServerBootstrap{
+						Listen: bootstrap.Listen,
+					},
+				}
+				// Persist ownership while the new server is still empty. If the
+				// write fails, remove it so a later migration cannot mistake it
+				// for administrator-owned configuration.
+				if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+					if cleanupErr := caddy.DeleteServer(client, serverName); cleanupErr != nil {
+						return fmt.Errorf("recording newly created Caddy server: %w (also failed to remove it: %v)", err, cleanupErr)
+					}
+					return fmt.Errorf("recording newly created Caddy server: %w", err)
+				}
+			} else if _, recorded := state.CaddyServers[serverName]; !recorded {
+				state.CaddyServers[serverName] = &server.CaddyServerState{
+					CreatedByVerna: false,
+				}
 			}
 			if err := caddy.EnsureServerRoutes(client, serverName); err != nil {
 				return fmt.Errorf("ensuring Caddy routes: %w", err)
@@ -234,6 +258,7 @@ func newAppInitCmd() *cobra.Command {
 			}
 
 			// Register app in state.
+			state.NextPort += 2
 			state.Apps[appName] = &server.AppState{
 				Domains:            domains,
 				ExecPath:           execPath,
@@ -256,6 +281,9 @@ func newAppInitCmd() *cobra.Command {
 
 			// Write updated state.
 			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+				if cleanupErr := caddy.DeleteAppRoute(client, appName); cleanupErr != nil {
+					return fmt.Errorf("writing server state: %w (also failed to remove the unrecorded Caddy route: %v)", err, cleanupErr)
+				}
 				return fmt.Errorf("writing server state: %w", err)
 			}
 

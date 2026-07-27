@@ -16,9 +16,63 @@ type StateMetadata struct {
 }
 
 type ServerState struct {
-	LastModifiedBy *StateMetadata       `json:"last_modified_by,omitempty"`
-	NextPort       int                  `json:"next_port"`
-	Apps           map[string]*AppState `json:"apps"`
+	LastModifiedBy *StateMetadata               `json:"last_modified_by,omitempty"`
+	NextPort       int                          `json:"next_port"`
+	Apps           map[string]*AppState         `json:"apps"`
+	Caddy          *CaddyState                  `json:"caddy,omitempty"`
+	CaddyServers   map[string]*CaddyServerState `json:"caddy_servers,omitempty"`
+}
+
+const (
+	CaddyManagementExternal = "external"
+	CaddyManagementPackage  = "package"
+	CaddyManagementCustom   = "custom"
+
+	CaddySourcePackage     = "package"
+	CaddySourceBinary      = "binary"
+	CaddySourceDownloadAPI = "download-api"
+)
+
+// CaddyState records lifecycle ownership separately from the live route
+// configuration Verna manages through Caddy's admin API.
+type CaddyState struct {
+	Management string          `json:"management"`
+	Service    string          `json:"service,omitempty"`
+	Desired    *CaddyDesired   `json:"desired,omitempty"`
+	Installed  *CaddyInstalled `json:"installed,omitempty"`
+}
+
+type CaddyDesired struct {
+	Source                  string   `json:"source"`
+	CaddyVersion            string   `json:"caddy_version"`
+	Modules                 []string `json:"modules,omitempty"`
+	PackageAutomaticUpdates bool     `json:"package_automatic_updates"`
+}
+
+type CaddyInstalled struct {
+	CaddyVersion    string         `json:"caddy_version"`
+	PackageVersion  string         `json:"package_version,omitempty"`
+	ResolvedModules []CaddyModule  `json:"resolved_modules,omitempty"`
+	BinarySHA256    string         `json:"binary_sha256"`
+	InstalledAt     string         `json:"installed_at"`
+	InstalledBy     *StateMetadata `json:"installed_by,omitempty"`
+}
+
+type CaddyModule struct {
+	ModuleName string `json:"module_name"`
+	Package    string `json:"package,omitempty"`
+	Version    string `json:"version,omitempty"`
+}
+
+// CaddyServerState records whether Verna may recreate a missing HTTP server.
+// Bootstrap is populated only for servers Verna created itself.
+type CaddyServerState struct {
+	CreatedByVerna bool                  `json:"created_by_verna"`
+	Bootstrap      *CaddyServerBootstrap `json:"bootstrap,omitempty"`
+}
+
+type CaddyServerBootstrap struct {
+	Listen []string `json:"listen"`
 }
 
 type AppState struct {
@@ -60,8 +114,10 @@ func (a *AppState) EffectiveCaddyHandleTemplate(slotName string) string {
 
 func NewServerState() *ServerState {
 	return &ServerState{
-		NextPort: DefaultStartPort,
-		Apps:     make(map[string]*AppState),
+		NextPort:     DefaultStartPort,
+		Apps:         make(map[string]*AppState),
+		Caddy:        &CaddyState{Management: CaddyManagementExternal},
+		CaddyServers: make(map[string]*CaddyServerState),
 	}
 }
 
@@ -72,6 +128,30 @@ func Parse(data []byte) (*ServerState, error) {
 	}
 	if state.Apps == nil {
 		state.Apps = make(map[string]*AppState)
+	}
+	if state.Caddy == nil {
+		// A state file which predates lifecycle ownership must never imply that
+		// Verna owns an installation it did not record.
+		state.Caddy = &CaddyState{Management: CaddyManagementExternal}
+	}
+	if state.Caddy.Management == "" {
+		state.Caddy.Management = CaddyManagementExternal
+	}
+	if state.CaddyServers == nil {
+		state.CaddyServers = make(map[string]*CaddyServerState)
+	}
+	// Before Caddy server provenance was recorded, selecting a server for an
+	// app did not mean Verna had created it. Conservatively import every
+	// referenced server as externally created.
+	for _, app := range state.Apps {
+		if app == nil || app.CaddyServer == "" {
+			continue
+		}
+		if _, ok := state.CaddyServers[app.CaddyServer]; !ok {
+			state.CaddyServers[app.CaddyServer] = &CaddyServerState{
+				CreatedByVerna: false,
+			}
+		}
 	}
 	return &state, nil
 }

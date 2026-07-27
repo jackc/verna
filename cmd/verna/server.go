@@ -58,7 +58,7 @@ func printCheckResults(results []checkResult) {
 		if !r.ok {
 			status = "FAIL"
 		}
-		fmt.Printf("  %-10s %s  %s\n", r.name, status, r.message)
+		fmt.Printf("  %-15s %s  %s\n", r.name, status, r.message)
 	}
 }
 
@@ -268,7 +268,13 @@ func newServerDoctorCmd() *cobra.Command {
 			if _, err := client.Run(fmt.Sprintf("test -f %s/verna.json", defaultRootDir)); err != nil {
 				results = append(results, checkResult{"verna.json", false, fmt.Sprintf("%s/verna.json not found (run server init)", defaultRootDir)})
 			} else {
-				results = append(results, checkResult{"verna.json", true, "found"})
+				state, readErr := server.ReadState(client, defaultRootDir)
+				if readErr != nil {
+					results = append(results, checkResult{"verna.json", false, readErr.Error()})
+				} else {
+					results = append(results, checkResult{"verna.json", true, "found"})
+					results = append(results, caddyDoctorResults(client, state.Caddy)...)
+				}
 			}
 
 			printCheckResults(results)
@@ -286,4 +292,201 @@ func newServerDoctorCmd() *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func newServerCaddyCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "caddy",
+		Short: "Inspect and manage the server-wide Caddy installation",
+	}
+	cmd.AddCommand(newServerCaddyStatusCmd())
+	return cmd
+}
+
+func newServerCaddyStatusCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Report Caddy ownership, health, versions, modules, and drift",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := connectToServer()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			state, err := server.ReadState(client, defaultRootDir)
+			if err != nil {
+				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
+			}
+
+			status := caddy.InspectLifecycle(client, state.Caddy)
+			printCaddyLifecycleStatus(status)
+			return nil
+		},
+	}
+}
+
+func caddyDoctorResults(client *ssh.Client, state *server.CaddyState) []checkResult {
+	status := caddy.InspectLifecycle(client, state)
+	var results []checkResult
+
+	if len(status.InspectionErrors) > 0 {
+		results = append(results, checkResult{"caddy inspect", false, status.InspectionErrors[0]})
+	} else if status.Selected == nil {
+		results = append(results, checkResult{"caddy binary", false, "selected Caddy binary could not be resolved"})
+	} else if status.Running != nil && status.Selected.SHA256 != "" &&
+		status.Running.SHA256 != "" && status.Selected.SHA256 != status.Running.SHA256 {
+		results = append(results, checkResult{"caddy binary", false, "running binary differs from selected on-disk binary"})
+	} else {
+		message := status.Selected.Version
+		if message == "" {
+			message = status.Selected.Path
+		}
+		results = append(results, checkResult{"caddy binary", true, message})
+	}
+
+	management := server.CaddyManagementExternal
+	if state != nil && state.Management != "" {
+		management = state.Management
+	}
+	switch management {
+	case server.CaddyManagementPackage, server.CaddyManagementCustom:
+		var problems []string
+		if !status.Package.Installed {
+			problems = append(problems, "caddy package is not installed")
+		}
+		if !status.Package.RepositoryConfigured {
+			problems = append(problems, "stable package repository is not configured")
+		}
+		if state != nil && state.Desired != nil && state.Desired.PackageAutomaticUpdates {
+			if !status.Package.SchedulerEnabled {
+				problems = append(problems, "periodic unattended upgrades are not enabled")
+			}
+			if !status.Package.OriginAllowed {
+				problems = append(problems, "Caddy package origin is not allowed for unattended upgrades")
+			}
+		}
+		if len(problems) > 0 {
+			results = append(results, checkResult{"caddy package", false, strings.Join(problems, "; ")})
+		} else {
+			results = append(results, checkResult{"caddy package", true, "repository and local update policy configured"})
+		}
+	default:
+		results = append(results, checkResult{"caddy package", true, "external lifecycle; package policy is not managed by Verna"})
+	}
+	return results
+}
+
+func printCaddyLifecycleStatus(status caddy.LifecycleStatus) {
+	valueOr := func(value, fallback string) string {
+		if value == "" {
+			return fallback
+		}
+		return value
+	}
+
+	fmt.Println("Caddy lifecycle status")
+	fmt.Printf("  Management:    %s\n", valueOr(status.Management, server.CaddyManagementExternal))
+	fmt.Printf("  Source:        %s\n", valueOr(status.Source, "not configured"))
+	fmt.Printf("  Service:       %s\n", valueOr(status.Service, "not configured"))
+	if status.ObservedService != "" && status.ObservedService != status.Service {
+		fmt.Printf("  Observed unit: %s\n", status.ObservedService)
+	}
+	fmt.Printf("  Service state: %s\n", formatServiceState(status))
+	fmt.Printf("  ExecStart:     %s\n", valueOr(status.ExecStartPath, "unavailable"))
+	if status.AdminAPIHealthy {
+		fmt.Println("  Admin API:     healthy (127.0.0.1:2019)")
+	} else {
+		fmt.Printf("  Admin API:     unavailable (%s)\n", valueOr(status.AdminAPIError, "unknown error"))
+	}
+
+	printCaddyBinaryStatus("Selected", status.Selected)
+	if status.Running == nil {
+		fmt.Println("  Running:       unavailable")
+	} else {
+		printCaddyBinaryStatus("Running", status.Running)
+	}
+
+	if status.Package.Installed {
+		fmt.Printf("  Package:       %s (candidate: %s)\n", status.Package.Version, valueOr(status.Package.Candidate, "unavailable"))
+	} else {
+		fmt.Printf("  Package:       not installed (candidate: %s)\n", valueOr(status.Package.Candidate, "unavailable"))
+	}
+	fmt.Printf("  Package repo:  %s\n", yesNo(status.Package.RepositoryConfigured))
+	fmt.Printf("  Auto updates:  scheduler=%s, caddy-origin=%s\n", yesNo(status.Package.SchedulerEnabled), yesNo(status.Package.OriginAllowed))
+
+	if len(status.InspectionErrors) > 0 {
+		fmt.Println("  Inspection limitations:")
+		for _, inspectionErr := range status.InspectionErrors {
+			fmt.Printf("    - %s\n", inspectionErr)
+		}
+	}
+	if len(status.Drift) == 0 {
+		fmt.Println("  Drift:         none detected")
+	} else {
+		fmt.Println("  Drift:")
+		for _, item := range status.Drift {
+			fmt.Printf("    - %s\n", item)
+		}
+	}
+}
+
+func printCaddyBinaryStatus(label string, binary *caddy.BinaryStatus) {
+	if binary == nil {
+		fmt.Printf("  %-14s unavailable\n", label+":")
+		return
+	}
+	fmt.Printf("  %-14s %s\n", label+":", binary.Path)
+	fmt.Printf("    Version:     %s\n", valueOrEmpty(binary.Version))
+	fmt.Printf("    SHA-256:     %s\n", valueOrEmpty(binary.SHA256))
+	if !binary.ModulesStructured {
+		fmt.Printf("    Modules:     structured details unavailable")
+		if binary.ModulesError != "" {
+			fmt.Printf(" (%s)", binary.ModulesError)
+		}
+		fmt.Println()
+		return
+	}
+	if len(binary.Modules) == 0 {
+		fmt.Println("    Modules:     no non-standard modules")
+		return
+	}
+	fmt.Println("    Modules:")
+	for _, module := range binary.Modules {
+		name := module.Package
+		if name == "" {
+			name = module.ModuleName
+		}
+		if module.Version != "" {
+			name += "@" + module.Version
+		}
+		fmt.Printf("      - %s\n", name)
+	}
+}
+
+func formatServiceState(status caddy.LifecycleStatus) string {
+	if status.Service == "" && status.ObservedService == "" {
+		return "not configured"
+	}
+	load := status.ServiceLoadState
+	active := status.ServiceActiveState
+	if load == "" && active == "" {
+		return "unavailable"
+	}
+	return valueOrEmpty(load) + "/" + valueOrEmpty(active)
+}
+
+func valueOrEmpty(value string) string {
+	if value == "" {
+		return "unavailable"
+	}
+	return value
+}
+
+func yesNo(value bool) string {
+	if value {
+		return "yes"
+	}
+	return "no"
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -27,6 +28,14 @@ type RouteConfig struct {
 	Port                int
 	CaddyHandleTemplate string // Go text/template producing the JSON "handle" array; empty = default reverse_proxy
 	SlotDir             string // e.g. "/var/lib/verna/apps/myapp/slots/blue"
+}
+
+type ServerBootstrap struct {
+	Listen []string `json:"listen"`
+}
+
+func DefaultServerBootstrap() ServerBootstrap {
+	return ServerBootstrap{Listen: []string{":80", ":443"}}
 }
 
 // HandleTemplateData is the data passed to the caddy handle template.
@@ -128,10 +137,20 @@ func ListServers(client *ssh.Client) ([]string, error) {
 // paths if they don't exist (e.g., on a fresh Caddy instance).
 func CreateServer(client *ssh.Client, name string) error {
 	httpClient := newHTTPClient(client)
-	serverJSON := []byte(`{"listen":[":80",":443"],"routes":[]}`)
+	serverJSON, err := json.Marshal(struct {
+		Listen []string          `json:"listen"`
+		Routes []json.RawMessage `json:"routes"`
+	}{
+		Listen: DefaultServerBootstrap().Listen,
+		Routes: []json.RawMessage{},
+	})
+	if err != nil {
+		return fmt.Errorf("encoding Caddy server bootstrap: %w", err)
+	}
+	namePath := url.PathEscape(name)
 
 	// Fast path: try creating the server directly (works if /config/apps/http/servers exists).
-	if err := caddyPut(httpClient, "/config/apps/http/servers/"+name, serverJSON); err == nil {
+	if err := caddyPut(httpClient, "/config/apps/http/servers/"+namePath, serverJSON); err == nil {
 		return nil
 	}
 
@@ -152,10 +171,24 @@ func CreateServer(client *ssh.Client, name string) error {
 		}
 	}
 
-	if err := caddyPut(httpClient, "/config/apps/http/servers/"+name, serverJSON); err != nil {
+	if err := caddyPut(httpClient, "/config/apps/http/servers/"+namePath, serverJSON); err != nil {
 		return fmt.Errorf("creating Caddy server %q: %w", name, err)
 	}
 	return nil
+}
+
+// DeleteServer removes an HTTP server by name.
+func DeleteServer(client *ssh.Client, name string) error {
+	req, err := http.NewRequest(http.MethodDelete, caddyBaseURL+"/config/apps/http/servers/"+url.PathEscape(name), nil)
+	if err != nil {
+		return fmt.Errorf("deleting Caddy server %q: %w", name, err)
+	}
+	resp, err := newHTTPClient(client).Do(req)
+	if err != nil {
+		return fmt.Errorf("deleting Caddy server %q: %w", name, err)
+	}
+	defer resp.Body.Close()
+	return checkResponse(resp, fmt.Sprintf("deleting Caddy server %q", name))
 }
 
 // EnsureServerRoutes ensures the routes array exists for the given Caddy server.
@@ -177,31 +210,31 @@ func EnsureServerRoutes(client *ssh.Client, serverName string) error {
 // ResolveCaddyServer determines which Caddy server to use for an app.
 // If caddyServerFlag is set, it verifies the server exists.
 // Otherwise: 0 servers → creates "verna", 1 server → uses it, multiple → error.
-func ResolveCaddyServer(client *ssh.Client, caddyServerFlag string) (string, error) {
+func ResolveCaddyServer(client *ssh.Client, caddyServerFlag string) (string, bool, error) {
 	servers, err := ListServers(client)
 	if err != nil {
-		return "", fmt.Errorf("listing Caddy servers: %w", err)
+		return "", false, fmt.Errorf("listing Caddy servers: %w", err)
 	}
 
 	if caddyServerFlag != "" {
 		if slices.Contains(servers, caddyServerFlag) {
-			return caddyServerFlag, nil
+			return caddyServerFlag, false, nil
 		}
-		return "", fmt.Errorf("Caddy server %q not found (available: %s)", caddyServerFlag, strings.Join(servers, ", "))
+		return "", false, fmt.Errorf("Caddy server %q not found (available: %s)", caddyServerFlag, strings.Join(servers, ", "))
 	}
 
 	switch len(servers) {
 	case 0:
 		fmt.Println("No Caddy HTTP servers found, creating \"verna\" server...")
 		if err := CreateServer(client, "verna"); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return "verna", nil
+		return "verna", true, nil
 	case 1:
 		fmt.Printf("Using Caddy server %q\n", servers[0])
-		return servers[0], nil
+		return servers[0], false, nil
 	default:
-		return "", fmt.Errorf("multiple Caddy servers found (%s), specify --caddy-server", strings.Join(servers, ", "))
+		return "", false, fmt.Errorf("multiple Caddy servers found (%s), specify --caddy-server", strings.Join(servers, ", "))
 	}
 }
 
