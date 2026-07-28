@@ -53,7 +53,13 @@ func newDeployCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -78,6 +84,7 @@ func newDeployCmd() *cobra.Command {
 				ReleaseID:           releaseID,
 				CaddyHandleTemplate: caddyHandleTemplate,
 				Meta:                newStateMetadata(),
+				StateLock:           stateLock,
 			})
 			if err != nil {
 				return fmt.Errorf("deploy failed: %w", err)

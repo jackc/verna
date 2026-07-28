@@ -144,6 +144,68 @@ verna --ssh-host myserver server caddy upgrade --binary ./caddy-new
 verna --ssh-host myserver server caddy rollback
 ```
 
+An optional build manifest makes Verna verify the declared core version and
+the exact non-standard module package set before activating a BYO binary:
+
+```json
+{
+  "caddy_version": "v2.11.3",
+  "modules": [
+    "github.com/caddy-dns/cloudflare@v0.2.2"
+  ]
+}
+```
+
+```sh
+verna --ssh-host myserver server caddy install \
+  --source binary --binary ./caddy --manifest-path ./caddy.json
+```
+
+Unknown manifest fields, duplicate module packages, unqualified module paths,
+and mismatched core or module versions are rejected. A BYO manifest must pin
+the core as `vX.Y.Z`; a module without `@version` asserts presence but does
+not pin the resolved version.
+
+For publicly registered modules, Verna can instead request a custom artifact
+from Caddy's hosted download service:
+
+```json
+{
+  "caddy_version": "latest",
+  "modules": [
+    "github.com/caddy-dns/cloudflare@v0.2.2"
+  ]
+}
+```
+
+```sh
+verna --ssh-host myserver server caddy install \
+  --source download-api --manifest-path ./caddy.json
+
+# Rebuild the stored manifest against the latest Caddy core
+verna --ssh-host myserver server caddy upgrade
+
+# Or replace the stored build policy
+verna --ssh-host myserver server caddy upgrade \
+  --manifest-path ./caddy-new.json
+```
+
+Hosted manifests must use `"caddy_version": "latest"`. Module versions may be
+omitted or pinned to a semantic version. The client detects the target
+server's Linux architecture, streams the response to a private local
+temporary file, verifies its ELF architecture, inspects the core and resolved
+modules after SSH upload, and then uses the same transactional activation as
+binary mode. The exact resolved core, modules, and SHA-256 digest are stored
+in the successful installation receipt; the manifest policy is stored as
+desired state for later upgrades.
+
+The hosted service is a build service, not an independently signed artifact
+repository. SHA-256 protects the subsequent local-to-server transfer and
+detects drift, but does not authenticate what the builder produced. The trust
+boundary therefore includes `caddyserver.com` and the public plugin sources.
+BYO binaries remain the path for private modules, patched forks, Go
+`replace` directives, and fully reproducible builds.
+
 Custom mode is layered on the same official package scaffolding and
 `caddy-api.service`. Verna applies the package's documented `dpkg-divert` and
 `update-alternatives` arrangement, stores artifacts by SHA-256 under
@@ -168,9 +230,10 @@ snapshot to the autosave path obtained from filtered `caddy environ` output
 and retries; the filter emits the path, not the service's other environment
 values.
 
-Rollback validates the retained binary against the current live config before
-switching. `server caddy rollback --force` bypasses only that pre-switch
-validation failure; snapshot and post-restart recovery checks still run.
+Rollback works for both uploaded and hosted custom artifacts and validates
+the retained binary against the current live config before switching.
+`server caddy rollback --force` bypasses only that pre-switch validation
+failure; snapshot and post-restart recovery checks still run.
 Lifecycle operations use a kernel-released remote `flock`, so concurrent
 install, adopt, upgrade, or rollback commands fail instead of overlapping.
 
@@ -202,6 +265,22 @@ verna --ssh-host myserver server caddy status
 
 Reports the configured management mode, source and service, the resolved `ExecStart` binary, selected and running versions and SHA-256 digests, non-standard modules, admin API health, local package/update configuration, and drift between desired state, the last successful installation receipt, and the live host. If an older external state has no configured service, Verna attempts read-only discovery from the process listening on the admin endpoint.
 
+Online checks are explicit:
+
+```sh
+verna --ssh-host myserver server caddy status --check-update
+```
+
+Package mode refreshes the configured apt metadata in an isolated remote
+temporary directory, compares the installed package with the stable
+repository candidate using Debian's version policy, and removes the temporary
+metadata afterward. Custom mode queries the latest release from Caddy's
+official upstream repository and explains whether the stored download
+manifest can be rebuilt or a new BYO binary is required. External mode reports
+the same upstream core version for information only and never claims lifecycle
+authority. Plain `status`, `doctor`, app status, deploys, and rollbacks do not
+perform these online checks.
+
 ### Reconcile Caddy routes
 
 ```sh
@@ -220,6 +299,14 @@ Sync rebuilds only the exact application routes declared by `verna.json` and pre
 Missing HTTP servers are recreated only when `caddy_servers` records that Verna created the server and includes its original bootstrap listeners. Verna never guesses listeners or TLS settings for an external server. Concurrent Caddy changes are protected by ETag/`If-Match` checks and bounded retries.
 
 Route IDs beginning with `verna_` are reserved for Verna. Normal sync preserves stale IDs in that namespace and reports them; `--prune` is the explicit, confirmed operation that removes the exact IDs shown in its preview. A reserved ID that appears concurrently after confirmation is preserved for the next run. Non-`verna_` routes are never pruned.
+
+Every `verna.json` write carries a monotonically increasing `revision`.
+Verna performs the revision comparison and atomic rename while holding a
+kernel-released remote `flock`; a stale concurrent command is rejected with
+the expected and current revisions instead of overwriting another operator's
+change. Read-only commands do not take this lock. The state lock is separate
+from the longer-lived Caddy lifecycle lease that prevents two
+install/upgrade/rollback transactions from overlapping.
 
 ### Check server prerequisites
 

@@ -91,7 +91,13 @@ func newConfigSetCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -267,7 +273,7 @@ func newConfigSetCmd() *cobra.Command {
 
 			// Write updated state. The settings were applied even if the restart
 			// or health check failed, so verna.json must reflect them.
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 

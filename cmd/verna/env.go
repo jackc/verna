@@ -281,7 +281,13 @@ Only one bare KEY may be given when stdin is not a terminal.`,
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -299,7 +305,7 @@ Only one bare KEY may be given when stdin is not a terminal.`,
 				fmt.Printf("Set %s\n", a.key)
 			}
 
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 
@@ -333,7 +339,13 @@ func newEnvUnsetCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -352,7 +364,7 @@ func newEnvUnsetCmd() *cobra.Command {
 				}
 			}
 
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 

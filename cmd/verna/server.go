@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -89,6 +90,12 @@ func newServerInitCmd() *cobra.Command {
 			}
 			defer client.Close()
 
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
 			// Create directory structure.
 			if _, err := client.Run(fmt.Sprintf("mkdir -p %s/apps", defaultRootDir)); err != nil {
 				return fmt.Errorf("creating directory structure: %w", err)
@@ -102,7 +109,7 @@ func newServerInitCmd() *cobra.Command {
 
 			// Write empty state file.
 			state := server.NewServerState()
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing initial state: %w", err)
 			}
 
@@ -178,6 +185,7 @@ func newServerCaddyCmd() *cobra.Command {
 func newServerCaddyInstallCmd() *cobra.Command {
 	var source string
 	var binaryPath string
+	var manifestPath string
 
 	cmd := &cobra.Command{
 		Use:   "install",
@@ -190,14 +198,35 @@ func newServerCaddyInstallCmd() *cobra.Command {
 			if err := server.ValidateCaddySource(source); err != nil {
 				return err
 			}
-			if source == server.CaddySourceDownloadAPI {
-				return fmt.Errorf("Caddy source %q is not implemented yet", source)
-			}
-			if source == server.CaddySourcePackage && binaryPath != "" {
-				return fmt.Errorf("--binary is valid only with --source binary")
-			}
-			if source == server.CaddySourceBinary && binaryPath == "" {
-				return fmt.Errorf("--binary is required with --source binary")
+			var manifest *caddy.BuildManifest
+			switch source {
+			case server.CaddySourcePackage:
+				if binaryPath != "" || manifestPath != "" {
+					return fmt.Errorf("--binary and --manifest-path are not valid with --source package")
+				}
+			case server.CaddySourceBinary:
+				if binaryPath == "" {
+					return fmt.Errorf("--binary is required with --source binary")
+				}
+				if manifestPath != "" {
+					var err error
+					manifest, err = caddy.ReadBuildManifest(manifestPath, source)
+					if err != nil {
+						return err
+					}
+				}
+			case server.CaddySourceDownloadAPI:
+				if binaryPath != "" {
+					return fmt.Errorf("--binary is valid only with --source binary")
+				}
+				if manifestPath == "" {
+					return fmt.Errorf("--manifest-path is required with --source download-api")
+				}
+				var err error
+				manifest, err = caddy.ReadBuildManifest(manifestPath, source)
+				if err != nil {
+					return err
+				}
 			}
 
 			client, err := connectToServer()
@@ -212,17 +241,26 @@ func newServerCaddyInstallCmd() *cobra.Command {
 			}
 			defer lock.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
 
 			observed := caddy.InspectLifecycle(client, state.Caddy)
-			if source == server.CaddySourceBinary {
+			if source == server.CaddySourceBinary || source == server.CaddySourceDownloadAPI {
 				if err := caddy.ValidateCustomInstallTransition(state.Caddy, observed); err != nil {
 					return err
 				}
-				return installCustomCaddyBinary(client, state, observed, binaryPath, "installed")
+				if source == server.CaddySourceBinary {
+					return installCustomCaddyBinary(client, stateLock, state, observed, binaryPath, manifest, "installed")
+				}
+				return installCustomCaddyDownload(cmd, client, stateLock, state, observed, manifest, "installed")
 			}
 
 			customToPackage := state.Caddy != nil &&
@@ -239,12 +277,14 @@ func newServerCaddyInstallCmd() *cobra.Command {
 			}
 			if customToPackage || resumeCustomToPackage {
 				if customToPackage &&
-					(state.Caddy.Desired == nil || state.Caddy.Desired.Source != server.CaddySourceBinary) {
-					return fmt.Errorf("custom-managed Caddy is not configured for uploaded binary artifacts")
+					(state.Caddy.Desired == nil ||
+						(state.Caddy.Desired.Source != server.CaddySourceBinary &&
+							state.Caddy.Desired.Source != server.CaddySourceDownloadAPI)) {
+					return fmt.Errorf("custom-managed Caddy is missing custom artifact desired state")
 				}
 				if customToPackage {
 					setPackageDesiredState(state)
-					if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+					if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 						return fmt.Errorf("recording desired Caddy package transition: %w", err)
 					}
 				}
@@ -256,7 +296,7 @@ func newServerCaddyInstallCmd() *cobra.Command {
 				}
 				fmt.Println("Validating and selecting the diverted official Caddy package binary...")
 				return caddy.ApplyPackageAlternative(client, state, defaultRootDir, func() error {
-					return verifyAndRecordPackageInstall(client, state, "selected")
+					return verifyAndRecordPackageInstall(client, stateLock, state, "selected")
 				})
 			}
 
@@ -266,7 +306,7 @@ func newServerCaddyInstallCmd() *cobra.Command {
 			preventCaddyfileServiceStart := caddy.PackageBootstrapMaskRequired(observed)
 
 			setPackageDesiredState(state)
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("recording desired Caddy package state: %w", err)
 			}
 
@@ -279,11 +319,12 @@ func newServerCaddyInstallCmd() *cobra.Command {
 				return err
 			}
 
-			return verifyAndRecordPackageInstall(client, state, "installed")
+			return verifyAndRecordPackageInstall(client, stateLock, state, "installed")
 		},
 	}
-	cmd.Flags().StringVar(&source, "source", "", "Caddy source (package or binary)")
+	cmd.Flags().StringVar(&source, "source", "", "Caddy source (package, binary, or download-api)")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "local custom Caddy binary")
+	cmd.Flags().StringVar(&manifestPath, "manifest-path", "", "local Caddy build manifest")
 	return cmd
 }
 
@@ -318,7 +359,13 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 			}
 			defer lock.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
@@ -343,7 +390,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				setCustomDesiredState(state, candidate)
+				setCustomDesiredState(state, candidate, server.CaddySourceBinary, nil)
 				fmt.Println("Adopting the existing custom-on-package Caddy layout...")
 				if err := caddy.ReconcilePackageFoundation(client, caddy.PackageFoundationOptions{}, func(message string) {
 					fmt.Println(message)
@@ -351,7 +398,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 					cleanupErr := caddy.CleanupCustomCandidate(client, candidate)
 					return errors.Join(err, cleanupErr)
 				}
-				applyErr := applyCustomCaddyCandidate(client, state, candidate, "adopted", false, true)
+				applyErr := applyCustomCaddyCandidate(client, stateLock, state, candidate, "adopted", false, true)
 				cleanupErr := caddy.CleanupCustomCandidate(client, candidate)
 				return errors.Join(applyErr, cleanupErr)
 			}
@@ -364,7 +411,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 			}
 
 			setPackageDesiredState(state)
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("recording adopted Caddy package state: %w", err)
 			}
 
@@ -376,7 +423,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 				return err
 			}
 
-			return verifyAndRecordPackageInstall(client, state, "adopted")
+			return verifyAndRecordPackageInstall(client, stateLock, state, "adopted")
 		},
 	}
 	cmd.Flags().StringVar(&management, "management", "", "management mode (package or custom)")
@@ -386,6 +433,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 
 func newServerCaddyUpgradeCmd() *cobra.Command {
 	var binaryPath string
+	var manifestPath string
 	cmd := &cobra.Command{
 		Use:   "upgrade",
 		Short: "Upgrade a Verna-managed package or custom Caddy",
@@ -403,7 +451,13 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 			}
 			defer lock.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
@@ -416,8 +470,8 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 				if state.Caddy.Desired.Source != server.CaddySourcePackage {
 					return fmt.Errorf("package-managed Caddy is missing package desired state")
 				}
-				if binaryPath != "" {
-					return fmt.Errorf("--binary is valid only for custom-managed Caddy")
+				if binaryPath != "" || manifestPath != "" {
+					return fmt.Errorf("--binary and --manifest-path are valid only for custom-managed Caddy")
 				}
 				fmt.Println("Refreshing the official repository and applying the current Caddy package candidate...")
 				if err := caddy.ReconcilePackageFoundation(client, caddy.PackageFoundationOptions{}, func(message string) {
@@ -425,17 +479,43 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 				}); err != nil {
 					return err
 				}
-				return verifyAndRecordPackageInstall(client, state, "upgraded")
+				return verifyAndRecordPackageInstall(client, stateLock, state, "upgraded")
 			case server.CaddyManagementCustom:
-				if state.Caddy.Desired.Source != server.CaddySourceBinary {
-					return fmt.Errorf("custom Caddy source %q is not supported by upgrade yet", state.Caddy.Desired.Source)
-				}
-				if binaryPath == "" {
-					return fmt.Errorf("--binary is required to upgrade a custom Caddy installed from a binary")
-				}
 				observed := caddy.InspectLifecycle(client, state.Caddy)
-				return installCustomCaddyBinary(client, state, observed, binaryPath, "upgraded")
+				switch state.Caddy.Desired.Source {
+				case server.CaddySourceBinary:
+					if binaryPath == "" {
+						return fmt.Errorf("--binary is required to upgrade a custom Caddy installed from a binary")
+					}
+					var manifest *caddy.BuildManifest
+					if manifestPath != "" {
+						manifest, err = caddy.ReadBuildManifest(manifestPath, server.CaddySourceBinary)
+						if err != nil {
+							return err
+						}
+					}
+					return installCustomCaddyBinary(client, stateLock, state, observed, binaryPath, manifest, "upgraded")
+				case server.CaddySourceDownloadAPI:
+					if binaryPath != "" {
+						return fmt.Errorf("--binary cannot upgrade a custom Caddy installed from download-api")
+					}
+					var manifest *caddy.BuildManifest
+					if manifestPath != "" {
+						manifest, err = caddy.ReadBuildManifest(manifestPath, server.CaddySourceDownloadAPI)
+					} else {
+						manifest, err = caddy.BuildManifestFromDesired(state.Caddy.Desired)
+					}
+					if err != nil {
+						return err
+					}
+					return installCustomCaddyDownload(cmd, client, stateLock, state, observed, manifest, "upgraded")
+				default:
+					return fmt.Errorf("custom Caddy source %q is not supported by upgrade", state.Caddy.Desired.Source)
+				}
 			case server.CaddyManagementExternal:
+				if binaryPath != "" || manifestPath != "" {
+					return fmt.Errorf("--binary and --manifest-path cannot upgrade external Caddy")
+				}
 				return fmt.Errorf("external Caddy lifecycle cannot be upgraded by Verna")
 			default:
 				return server.ValidateCaddyManagement(state.Caddy.Management)
@@ -443,6 +523,7 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "local custom Caddy binary")
+	cmd.Flags().StringVar(&manifestPath, "manifest-path", "", "replacement Caddy build manifest")
 	return cmd
 }
 
@@ -465,26 +546,38 @@ func newServerCaddyRollbackCmd() *cobra.Command {
 			}
 			defer lock.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
 			if state.Caddy == nil || state.Caddy.Management != server.CaddyManagementCustom ||
-				state.Caddy.Desired == nil || state.Caddy.Desired.Source != server.CaddySourceBinary {
-				return fmt.Errorf("Caddy rollback is supported only for custom binary installations")
+				state.Caddy.Desired == nil ||
+				(state.Caddy.Desired.Source != server.CaddySourceBinary &&
+					state.Caddy.Desired.Source != server.CaddySourceDownloadAPI) {
+				return fmt.Errorf("Caddy rollback is supported only for custom installations")
 			}
 
 			candidate, err := caddy.FindRollbackCandidate(client)
 			if err != nil {
 				return err
 			}
-			setCustomDesiredState(state, candidate)
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if state.Caddy.Desired.Source == server.CaddySourceBinary {
+				setCustomDesiredState(state, candidate, server.CaddySourceBinary, nil)
+			} else {
+				state.Caddy.Desired.BinarySHA256 = candidate.SHA256
+			}
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("recording desired custom Caddy rollback state: %w", err)
 			}
 
 			fmt.Printf("Rolling back to retained Caddy %s (%s)...\n", candidate.Version, candidate.SHA256)
-			return applyCustomCaddyCandidate(client, state, candidate, "rolled back", force, false)
+			return applyCustomCaddyCandidate(client, stateLock, state, candidate, "rolled back", force, false)
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "continue rollback when the retained binary cannot validate the current config")
@@ -501,9 +594,11 @@ func acquireCaddyLifecycleLock(client *ssh.Client) (*ssh.Lock, error) {
 
 func installCustomCaddyBinary(
 	client *ssh.Client,
+	stateLock *server.StateLock,
 	state *server.ServerState,
 	observed caddy.LifecycleStatus,
 	binaryPath string,
+	manifest *caddy.BuildManifest,
 	action string,
 ) error {
 	file, err := os.Open(binaryPath)
@@ -519,14 +614,57 @@ func installCustomCaddyBinary(
 		return fmt.Errorf("custom Caddy binary %q is not a regular file", binaryPath)
 	}
 
-	fmt.Println("Uploading and inspecting the custom Caddy candidate...")
-	candidate, err := caddy.StageCustomCandidate(client, file)
+	return installCustomCaddyReader(client, stateLock, state, observed, file, server.CaddySourceBinary, manifest, action)
+}
+
+func installCustomCaddyDownload(
+	cmd *cobra.Command,
+	client *ssh.Client,
+	stateLock *server.StateLock,
+	state *server.ServerState,
+	observed caddy.LifecycleStatus,
+	manifest *caddy.BuildManifest,
+	action string,
+) (retErr error) {
+	platform, err := caddy.InspectBuildPlatform(client)
 	if err != nil {
 		return err
 	}
+	fmt.Printf("Requesting a hosted Caddy build for %s/%s...\n", platform.OS, platform.Arch)
+	build, err := caddy.DownloadHostedBuild(cmd.Context(), platform, manifest)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, build.Close())
+	}()
+	return installCustomCaddyReader(client, stateLock, state, observed, build, server.CaddySourceDownloadAPI, manifest, action)
+}
 
-	setCustomDesiredState(state, candidate)
-	if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+func installCustomCaddyReader(
+	client *ssh.Client,
+	stateLock *server.StateLock,
+	state *server.ServerState,
+	observed caddy.LifecycleStatus,
+	reader io.Reader,
+	source string,
+	manifest *caddy.BuildManifest,
+	action string,
+) error {
+	fmt.Println("Uploading and inspecting the custom Caddy candidate...")
+	candidate, err := caddy.StageCustomCandidate(client, reader)
+	if err != nil {
+		return err
+	}
+	if manifest != nil {
+		if err := caddy.VerifyCandidateManifest(candidate, manifest, source); err != nil {
+			cleanupErr := caddy.CleanupCustomCandidate(client, candidate)
+			return errors.Join(fmt.Errorf("verifying custom Caddy candidate against manifest: %w", err), cleanupErr)
+		}
+	}
+
+	setCustomDesiredState(state, candidate, source, manifest)
+	if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 		cleanupErr := caddy.CleanupCustomCandidate(client, candidate)
 		return errors.Join(fmt.Errorf("recording desired custom Caddy state: %w", err), cleanupErr)
 	}
@@ -545,33 +683,33 @@ func installCustomCaddyBinary(
 		fmt.Println("Official Caddy package scaffolding and update policy already verified.")
 	}
 
-	applyErr := applyCustomCaddyCandidate(client, state, candidate, action, false, false)
+	applyErr := applyCustomCaddyCandidate(client, stateLock, state, candidate, action, false, false)
 	cleanupErr := caddy.CleanupCustomCandidate(client, candidate)
 	return errors.Join(applyErr, cleanupErr)
 }
 
-func setCustomDesiredState(state *server.ServerState, candidate *caddy.CustomCandidate) {
+func setCustomDesiredState(
+	state *server.ServerState,
+	candidate *caddy.CustomCandidate,
+	source string,
+	manifest *caddy.BuildManifest,
+) {
 	var installed *server.CaddyInstalled
 	if state.Caddy != nil {
 		installed = state.Caddy.Installed
 	}
-	modules := make([]string, 0, len(candidate.Modules))
-	for _, module := range candidate.Modules {
-		if module.Package == "" {
-			continue
-		}
-		spec := module.Package
-		if module.Version != "" {
-			spec += "@" + module.Version
-		}
-		modules = append(modules, spec)
+	caddyVersion := candidate.Version
+	modules := caddy.CandidateModuleSpecs(candidate)
+	if manifest != nil {
+		caddyVersion = manifest.CaddyVersion
+		modules = append([]string(nil), manifest.Modules...)
 	}
 	state.Caddy = &server.CaddyState{
 		Management: server.CaddyManagementCustom,
 		Service:    caddy.PackageServiceName,
 		Desired: &server.CaddyDesired{
-			Source:                  server.CaddySourceBinary,
-			CaddyVersion:            candidate.Version,
+			Source:                  source,
+			CaddyVersion:            caddyVersion,
 			BinarySHA256:            candidate.SHA256,
 			Modules:                 modules,
 			PackageAutomaticUpdates: true,
@@ -582,6 +720,7 @@ func setCustomDesiredState(state *server.ServerState, candidate *caddy.CustomCan
 
 func applyCustomCaddyCandidate(
 	client *ssh.Client,
+	stateLock *server.StateLock,
 	state *server.ServerState,
 	candidate *caddy.CustomCandidate,
 	action string,
@@ -605,7 +744,7 @@ func applyCustomCaddyCandidate(
 			InstalledAt:     time.Now().UTC().Format(time.RFC3339),
 			InstalledBy:     &meta,
 		}
-		if err := server.WriteState(client, defaultRootDir, state, meta); err != nil {
+		if err := stateLock.WriteState(defaultRootDir, state, meta); err != nil {
 			return err
 		}
 		fmt.Printf("Custom Caddy %s %s and running through %s (%s).\n",
@@ -632,7 +771,12 @@ func setPackageDesiredState(state *server.ServerState) {
 	}
 }
 
-func verifyAndRecordPackageInstall(client *ssh.Client, state *server.ServerState, action string) error {
+func verifyAndRecordPackageInstall(
+	client *ssh.Client,
+	stateLock *server.StateLock,
+	state *server.ServerState,
+	action string,
+) error {
 	var status caddy.LifecycleStatus
 	for attempt := 0; attempt < 6; attempt++ {
 		status = caddy.InspectLifecycle(client, state.Caddy)
@@ -659,7 +803,7 @@ func verifyAndRecordPackageInstall(client *ssh.Client, state *server.ServerState
 		InstalledAt:     time.Now().UTC().Format(time.RFC3339),
 		InstalledBy:     &meta,
 	}
-	if err := server.WriteState(client, defaultRootDir, state, meta); err != nil {
+	if err := stateLock.WriteState(defaultRootDir, state, meta); err != nil {
 		return fmt.Errorf("recording successful Caddy package installation: %w", err)
 	}
 
@@ -669,7 +813,8 @@ func verifyAndRecordPackageInstall(client *ssh.Client, state *server.ServerState
 }
 
 func newServerCaddyStatusCmd() *cobra.Command {
-	return &cobra.Command{
+	var checkUpdate bool
+	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Report Caddy ownership, health, versions, modules, and drift",
 		Args:  cobra.NoArgs,
@@ -687,9 +832,20 @@ func newServerCaddyStatusCmd() *cobra.Command {
 
 			status := caddy.InspectLifecycle(client, state.Caddy)
 			printCaddyLifecycleStatus(status)
+			if checkUpdate {
+				fmt.Println()
+				fmt.Println("Checking for Caddy updates...")
+				update, err := caddy.CheckLifecycleUpdate(cmd.Context(), client, state.Caddy, status)
+				if err != nil {
+					return err
+				}
+				printCaddyLifecycleUpdate(update)
+			}
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&checkUpdate, "check-update", false, "query apt or the upstream Caddy release service")
+	return cmd
 }
 
 func newServerCaddySyncCmd() *cobra.Command {
@@ -708,7 +864,17 @@ func newServerCaddySyncCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			var state *server.ServerState
+			if dryRun {
+				state, err = server.ReadState(client, defaultRootDir)
+			} else {
+				stateLock, lockErr := server.AcquireStateLock(client)
+				if lockErr != nil {
+					return lockErr
+				}
+				defer stateLock.Close()
+				state, err = stateLock.ReadState(defaultRootDir)
+			}
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
@@ -988,6 +1154,41 @@ func printCaddyBinaryStatus(label string, binary *caddy.BinaryStatus) {
 			name += "@" + module.Version
 		}
 		fmt.Printf("      - %s\n", name)
+	}
+}
+
+func printCaddyLifecycleUpdate(update caddy.LifecycleUpdate) {
+	valueOr := func(value, fallback string) string {
+		if value == "" {
+			return fallback
+		}
+		return value
+	}
+
+	fmt.Println("Caddy update status")
+	fmt.Printf("  Management:    %s\n", valueOr(update.Management, server.CaddyManagementExternal))
+	if update.Management == server.CaddyManagementPackage {
+		fmt.Printf("  Installed:     %s\n", valueOr(update.CurrentPackage, "unavailable"))
+		fmt.Printf("  Apt candidate: %s\n", valueOr(update.CandidatePackage, "unavailable"))
+	} else {
+		fmt.Printf("  Installed core: %s\n", valueOr(update.CurrentCore, "unavailable"))
+		fmt.Printf("  Latest core:   %s\n", valueOr(update.LatestCore, "unavailable"))
+	}
+	if update.Comparable {
+		if update.UpdateAvailable {
+			fmt.Println("  Result:        update available")
+		} else {
+			fmt.Println("  Result:        current")
+		}
+	} else {
+		fmt.Println("  Result:        versions could not be compared")
+	}
+	fmt.Printf("  Policy:        %s\n", valueOr(update.Policy, "not configured"))
+	if len(update.Modules) > 0 {
+		fmt.Println("  Stored modules:")
+		for _, module := range update.Modules {
+			fmt.Printf("    - %s\n", module)
+		}
 	}
 }
 

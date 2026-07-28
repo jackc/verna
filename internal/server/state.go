@@ -1,9 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"time"
+	"io"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/jackc/verna/internal/ssh"
 )
@@ -17,6 +22,7 @@ type StateMetadata struct {
 
 type ServerState struct {
 	LastModifiedBy *StateMetadata               `json:"last_modified_by,omitempty"`
+	Revision       uint64                       `json:"revision"`
 	NextPort       int                          `json:"next_port"`
 	Apps           map[string]*AppState         `json:"apps"`
 	Caddy          *CaddyState                  `json:"caddy,omitempty"`
@@ -176,30 +182,188 @@ func ReadState(client *ssh.Client, rootDir string) (*ServerState, error) {
 }
 
 func WriteState(client *ssh.Client, rootDir string, state *ServerState, meta StateMetadata) error {
+	return writeState(client, rootDir, state, meta)
+}
+
+const StateLockPath = "/run/lock/verna-state.lock"
+
+// StateLock is a transaction-wide remote lease for commands that derive live
+// side effects from server state. Callers must acquire it before ReadState and
+// hold it until every related side effect and state write has completed.
+type StateLock struct {
+	client *ssh.Client
+	lease  *ssh.Lock
+}
+
+// AcquireStateLock prevents another state-derived mutation from starting on
+// the target server until the returned lease is closed.
+func AcquireStateLock(client *ssh.Client) (*StateLock, error) {
+	if client == nil {
+		return nil, fmt.Errorf("SSH client is required for server state lock")
+	}
+	lease, err := client.AcquireLock(StateLockPath)
+	if err != nil {
+		return nil, fmt.Errorf("another server state mutation is in progress: %w", err)
+	}
+	return &StateLock{client: client, lease: lease}, nil
+}
+
+// ReadState reads the authoritative state while this transaction holds the
+// state mutation lease.
+func (lock *StateLock) ReadState(rootDir string) (*ServerState, error) {
+	if lock == nil || lock.client == nil || lock.lease == nil {
+		return nil, fmt.Errorf("server state lock is not held")
+	}
+	return ReadState(lock.client, rootDir)
+}
+
+// WriteState commits state while this transaction continues to hold the lease.
+// The CAS remains as a defensive check, but deliberately does not reacquire
+// the same remote flock.
+func (lock *StateLock) WriteState(rootDir string, state *ServerState, meta StateMetadata) error {
+	if lock == nil || lock.client == nil || lock.lease == nil {
+		return fmt.Errorf("server state lock is not held")
+	}
+	return writeStateUnderLock(lock.client, rootDir, state, meta)
+}
+
+// Close releases the transaction-wide state mutation lease.
+func (lock *StateLock) Close() error {
+	if lock == nil || lock.lease == nil {
+		return nil
+	}
+	err := lock.lease.Close()
+	lock.lease = nil
+	lock.client = nil
+	return err
+}
+
+var stateConflictPattern = regexp.MustCompile(`VERNA_STATE_CONFLICT expected=([0-9]+) current=([0-9]+)`)
+
+type StateConflictError struct {
+	Expected uint64
+	Current  uint64
+}
+
+func (err *StateConflictError) Error() string {
+	return fmt.Sprintf(
+		"server state changed concurrently (expected revision %d, found %d); retry the command",
+		err.Expected,
+		err.Current,
+	)
+}
+
+type stateRemote interface {
+	RunWithInput(string, io.Reader) (string, error)
+}
+
+func writeState(remote stateRemote, rootDir string, state *ServerState, meta StateMetadata) (retErr error) {
+	return writeStateWithLockMode(remote, rootDir, state, meta, false)
+}
+
+func writeStateUnderLock(remote stateRemote, rootDir string, state *ServerState, meta StateMetadata) (retErr error) {
+	return writeStateWithLockMode(remote, rootDir, state, meta, true)
+}
+
+func writeStateWithLockMode(
+	remote stateRemote,
+	rootDir string,
+	state *ServerState,
+	meta StateMetadata,
+	lockHeld bool,
+) (retErr error) {
+	if state == nil {
+		return fmt.Errorf("server state is required")
+	}
+	if rootDir == "" || rootDir == "/" || !path.IsAbs(rootDir) ||
+		path.Clean(rootDir) != rootDir || strings.ContainsAny(rootDir, "\r\n\x00") {
+		return fmt.Errorf("server state root directory must be a safe absolute path")
+	}
+	if state.Revision == ^uint64(0) {
+		return fmt.Errorf("server state revision cannot be incremented")
+	}
+
+	previousRevision := state.Revision
+	previousLastModifiedBy := state.LastModifiedBy
+	state.Revision++
 	state.LastModifiedBy = &meta
+	defer func() {
+		if retErr != nil {
+			state.Revision = previousRevision
+			state.LastModifiedBy = previousLastModifiedBy
+		}
+	}()
+
 	data, err := Marshal(state)
 	if err != nil {
 		return err
 	}
 
 	path := rootDir + "/verna.json"
-
-	// Backup current state file (ignore errors if file doesn't exist yet).
-	backupPath := path + ".bak." + fmt.Sprintf("%d", time.Now().UnixNano())
-	client.Run(fmt.Sprintf("cp %q %q 2>/dev/null", path, backupPath))
-
-	// Prune old backups, keeping only the most recent 10.
-	client.Run(fmt.Sprintf("ls -1t %q.bak.* 2>/dev/null | tail -n +11 | xargs -r rm --", path))
-
-	tmpPath := path + ".tmp." + fmt.Sprintf("%d", time.Now().UnixNano())
-
-	// Write to temp file, then atomically rename.
-	if _, err := client.Run(fmt.Sprintf("cat > %q << 'VERNA_EOF'\n%sVERNA_EOF", tmpPath, string(data))); err != nil {
-		return fmt.Errorf("writing temp state file: %w", err)
+	command := stateCASCommand(path, previousRevision, lockHeld)
+	if _, err := remote.RunWithInput(command, bytes.NewReader(data)); err != nil {
+		if conflict := parseStateConflict(err); conflict != nil {
+			return conflict
+		}
+		return fmt.Errorf("atomically writing server state revision %d: %w", state.Revision, err)
 	}
-	if _, err := client.Run(fmt.Sprintf("mv %q %q", tmpPath, path)); err != nil {
-		return fmt.Errorf("renaming temp state file: %w", err)
-	}
-
 	return nil
+}
+
+func stateCASCommand(path string, expected uint64, lockHeld bool) string {
+	const script = `set -eu
+path=$1
+expected=$2
+tmp=$(mktemp "$path.tmp.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT HUP INT TERM
+cat > "$tmp"
+chmod 0600 "$tmp"
+if test -f "$path"; then
+	current=$(sed -n 's/^[[:space:]]*"revision"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*,\{0,1\}[[:space:]]*$/\1/p' "$path" | head -n 1)
+	if test -z "$current"; then current=0; fi
+else
+	current=0
+fi
+if test "$current" != "$expected"; then
+	printf 'VERNA_STATE_CONFLICT expected=%s current=%s\n' "$expected" "$current" >&2
+	exit 73
+fi
+if test -f "$path"; then
+	cp -- "$path" "$path.bak.$(date +%s%N).$$"
+fi
+sync -f "$tmp"
+mv -- "$tmp" "$path"
+trap - EXIT HUP INT TERM
+set +e
+sync -f "$(dirname -- "$path")"
+ls -1t "$path".bak.* 2>/dev/null | tail -n +11 | while IFS= read -r old; do
+	rm -f -- "$old"
+done
+exit 0`
+	command := "sh -c " + stateShellQuote(script) +
+		" sh " + stateShellQuote(path) + " " + strconv.FormatUint(expected, 10)
+	if lockHeld {
+		return command
+	}
+	return "flock --exclusive " + stateShellQuote(StateLockPath) + " " + command
+}
+
+func parseStateConflict(err error) error {
+	if err == nil {
+		return nil
+	}
+	match := stateConflictPattern.FindStringSubmatch(err.Error())
+	if len(match) != 3 {
+		return nil
+	}
+	expected, expectedErr := strconv.ParseUint(match[1], 10, 64)
+	current, currentErr := strconv.ParseUint(match[2], 10, 64)
+	if expectedErr != nil || currentErr != nil {
+		return nil
+	}
+	return &StateConflictError{Expected: expected, Current: current}
+}
+
+func stateShellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
 }

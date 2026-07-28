@@ -151,8 +151,14 @@ func newAppInitCmd() *cobra.Command {
 			}
 			defer client.Close()
 
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
 			// Read server state.
-			state, err := server.ReadState(client, defaultRootDir)
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("server not initialized (run `verna server init` first): %w", err)
 			}
@@ -233,7 +239,7 @@ func newAppInitCmd() *cobra.Command {
 				// Persist ownership while the new server is still empty. If the
 				// write fails, remove it so a later migration cannot mistake it
 				// for administrator-owned configuration.
-				if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+				if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 					if cleanupErr := caddy.DeleteServer(client, serverName); cleanupErr != nil {
 						return fmt.Errorf("recording newly created Caddy server: %w (also failed to remove it: %v)", err, cleanupErr)
 					}
@@ -280,7 +286,7 @@ func newAppInitCmd() *cobra.Command {
 			}
 
 			// Write updated state.
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				if cleanupErr := caddy.DeleteAppRoute(client, appName); cleanupErr != nil {
 					return fmt.Errorf("writing server state: %w (also failed to remove the unrecorded Caddy route: %v)", err, cleanupErr)
 				}
@@ -330,7 +336,13 @@ func newAppDeleteCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -391,7 +403,7 @@ func newAppDeleteCmd() *cobra.Command {
 
 			// Remove app from state.
 			delete(state.Apps, appName)
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 

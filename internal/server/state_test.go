@@ -1,6 +1,13 @@
 package server
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +27,238 @@ func TestNewServerState(t *testing.T) {
 	}
 	if state.CaddyServers == nil {
 		t.Fatal("expected CaddyServers to be initialized")
+	}
+}
+
+type fakeStateRemote struct {
+	command string
+	input   []byte
+	err     error
+}
+
+type localStateRemote struct {
+	lockPath string
+	path     string
+}
+
+func (remote *localStateRemote) RunWithInput(command string, reader io.Reader) (string, error) {
+	command = strings.Replace(command, StateLockPath, remote.lockPath, 1)
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Stdin = reader
+	if remote.path != "" {
+		cmd.Env = append(os.Environ(), "PATH="+remote.path)
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("local state command: %w: %s", err, output)
+	}
+	return string(output), nil
+}
+
+func (remote *fakeStateRemote) RunWithInput(command string, reader io.Reader) (string, error) {
+	remote.command = command
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return "", err
+	}
+	remote.input = data
+	return "", remote.err
+}
+
+func TestWriteStateIncrementsRevisionInsideCASPayload(t *testing.T) {
+	state := NewServerState()
+	state.Revision = 7
+	previousMeta := &StateMetadata{Verna: "old", Username: "previous"}
+	state.LastModifiedBy = previousMeta
+	meta := StateMetadata{Verna: "new", Username: "operator"}
+	remote := &fakeStateRemote{}
+
+	if err := writeState(remote, "/var/lib/verna", state, meta); err != nil {
+		t.Fatalf("writeState failed: %v", err)
+	}
+	if state.Revision != 8 || state.LastModifiedBy == nil ||
+		*state.LastModifiedBy != meta {
+		t.Fatalf("state was not advanced after successful CAS: %#v", state)
+	}
+	written, err := Parse(remote.input)
+	if err != nil {
+		t.Fatalf("written state is invalid: %v", err)
+	}
+	if written.Revision != 8 || written.LastModifiedBy == nil ||
+		*written.LastModifiedBy != meta {
+		t.Fatalf("unexpected CAS payload: %#v", written)
+	}
+	for _, fragment := range []string{
+		"flock --exclusive",
+		StateLockPath,
+		"/var/lib/verna/verna.json",
+		" 7",
+		"VERNA_STATE_CONFLICT",
+		`mv -- "$tmp" "$path"`,
+	} {
+		if !strings.Contains(remote.command, fragment) {
+			t.Fatalf("CAS command missing %q: %s", fragment, remote.command)
+		}
+	}
+}
+
+func TestWriteStateUnderLockDoesNotReacquireRemoteLease(t *testing.T) {
+	state := NewServerState()
+	remote := &fakeStateRemote{}
+
+	if err := writeStateUnderLock(remote, "/var/lib/verna", state, StateMetadata{}); err != nil {
+		t.Fatalf("writeStateUnderLock failed: %v", err)
+	}
+	if strings.Contains(remote.command, "flock") {
+		t.Fatalf("locked state write tried to reacquire its lease: %s", remote.command)
+	}
+	if !strings.Contains(remote.command, "VERNA_STATE_CONFLICT") {
+		t.Fatalf("locked state write lost its defensive CAS: %s", remote.command)
+	}
+}
+
+func TestWriteStateConflictRestoresInMemoryState(t *testing.T) {
+	previousMeta := &StateMetadata{Verna: "old", Username: "previous"}
+	state := NewServerState()
+	state.Revision = 4
+	state.LastModifiedBy = previousMeta
+	remote := &fakeStateRemote{err: errors.New(
+		"remote command failed: VERNA_STATE_CONFLICT expected=4 current=5",
+	)}
+
+	err := writeState(remote, "/var/lib/verna", state, StateMetadata{Verna: "new"})
+	var conflict *StateConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("expected StateConflictError, got %v", err)
+	}
+	if conflict.Expected != 4 || conflict.Current != 5 {
+		t.Fatalf("unexpected conflict: %#v", conflict)
+	}
+	if state.Revision != 4 || state.LastModifiedBy != previousMeta {
+		t.Fatalf("failed CAS changed in-memory state: %#v", state)
+	}
+}
+
+func TestWriteStateRemoteFailureRestoresInMemoryState(t *testing.T) {
+	state := NewServerState()
+	state.Revision = 2
+	remote := &fakeStateRemote{err: errors.New("connection lost")}
+	err := writeState(remote, "/var/lib/verna", state, StateMetadata{Verna: "new"})
+	if err == nil || !strings.Contains(err.Error(), "atomically writing") {
+		t.Fatalf("unexpected write error: %v", err)
+	}
+	if state.Revision != 2 || state.LastModifiedBy != nil {
+		t.Fatalf("failed write changed in-memory state: %#v", state)
+	}
+}
+
+func TestWriteStateIgnoresBackupPruneFailureAfterCommit(t *testing.T) {
+	rootDir := t.TempDir()
+	binDir := t.TempDir()
+	remote := &localStateRemote{
+		lockPath: filepath.Join(rootDir, "state.lock"),
+		path:     binDir + ":" + os.Getenv("PATH"),
+	}
+	rmPath := filepath.Join(binDir, "rm")
+	rmLogPath := filepath.Join(rootDir, "rm.log")
+	rmScript := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+	*.bak.*)
+		printf '%%s\n' "$*" >> %q
+		exit 1
+		;;
+esac
+exec /bin/rm "$@"
+`, rmLogPath)
+	if err := os.WriteFile(rmPath, []byte(rmScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	initial := NewServerState()
+	initialData, err := Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(rootDir, "verna.json")
+	if err := os.WriteFile(statePath, initialData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 11; i++ {
+		backupPath := fmt.Sprintf("%s.bak.%02d", statePath, i)
+		if err := os.WriteFile(backupPath, initialData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state := NewServerState()
+	if err := writeState(remote, rootDir, state, StateMetadata{Verna: "committed"}); err != nil {
+		t.Fatalf("state write reported failure after commit: %v", err)
+	}
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Revision != 1 || persisted.LastModifiedBy == nil ||
+		persisted.LastModifiedBy.Verna != "committed" {
+		t.Fatalf("new revision was not committed: %#v", persisted)
+	}
+	rmLog, err := os.ReadFile(rmLogPath)
+	if err != nil {
+		t.Fatalf("backup pruning did not exercise the failing rm: %v", err)
+	}
+	if !strings.Contains(string(rmLog), ".bak.") {
+		t.Fatalf("unexpected backup prune log: %q", rmLog)
+	}
+}
+
+func TestWriteStateRejectsUnsafeRoot(t *testing.T) {
+	for _, root := range []string{"", "/", "relative", "/var/lib/../tmp", "/var/lib/verna\n/tmp"} {
+		state := NewServerState()
+		if err := writeState(&fakeStateRemote{}, root, state, StateMetadata{}); err == nil {
+			t.Fatalf("expected root %q to be rejected", root)
+		}
+		if state.Revision != 0 {
+			t.Fatalf("invalid root changed revision for %q", root)
+		}
+	}
+}
+
+func TestWriteStateCASRejectsAStaleConcurrentSnapshot(t *testing.T) {
+	rootDir := t.TempDir()
+	remote := &localStateRemote{lockPath: filepath.Join(rootDir, "state.lock")}
+	first := NewServerState()
+	second := NewServerState()
+
+	if err := writeState(remote, rootDir, first, StateMetadata{Verna: "first"}); err != nil {
+		t.Fatalf("first writeState failed: %v", err)
+	}
+	err := writeState(remote, rootDir, second, StateMetadata{Verna: "stale"})
+	var conflict *StateConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("expected stale snapshot conflict, got %v", err)
+	}
+	if conflict.Expected != 0 || conflict.Current != 1 {
+		t.Fatalf("unexpected stale conflict: %#v", conflict)
+	}
+
+	data, err := os.ReadFile(filepath.Join(rootDir, "verna.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Revision != 1 || persisted.LastModifiedBy == nil ||
+		persisted.LastModifiedBy.Verna != "first" {
+		t.Fatalf("stale writer replaced state: %#v", persisted)
+	}
+	if second.Revision != 0 || second.LastModifiedBy != nil {
+		t.Fatalf("stale in-memory snapshot was not restored: %#v", second)
 	}
 }
 

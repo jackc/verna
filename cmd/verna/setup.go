@@ -33,7 +33,13 @@ func newSetupRunCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -53,7 +59,7 @@ func newSetupRunCmd() *cobra.Command {
 			}
 
 			app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
-			if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 				return fmt.Errorf("writing server state: %w", err)
 			}
 

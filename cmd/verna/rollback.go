@@ -29,7 +29,13 @@ func newRollbackCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			state, err := server.ReadState(client, defaultRootDir)
+			stateLock, err := server.AcquireStateLock(client)
+			if err != nil {
+				return err
+			}
+			defer stateLock.Close()
+
+			state, err := stateLock.ReadState(defaultRootDir)
 			if err != nil {
 				return fmt.Errorf("reading server state: %w", err)
 			}
@@ -108,7 +114,7 @@ func newRollbackCmd() *cobra.Command {
 			previousLastModifiedBy := state.LastModifiedBy
 			persist := func() error {
 				app.ActiveSlot = targetSlot
-				if err := server.WriteState(client, defaultRootDir, state, newStateMetadata()); err != nil {
+				if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
 					app.ActiveSlot = previousActiveSlot
 					state.LastModifiedBy = previousLastModifiedBy
 					return err

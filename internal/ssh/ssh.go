@@ -103,6 +103,20 @@ func Connect(cfg ConnectConfig) (*Client, error) {
 // Run executes a command on the remote server and returns its stdout.
 // If the command fails, the error includes stderr.
 func (c *Client) Run(cmd string) (string, error) {
+	return c.run(cmd, nil)
+}
+
+// RunWithInput executes a command with reader connected to its standard
+// input. It is used when content must be consumed inside one remote critical
+// section rather than uploaded in a separate SSH session.
+func (c *Client) RunWithInput(cmd string, reader io.Reader) (string, error) {
+	if reader == nil {
+		return "", fmt.Errorf("remote command input is required")
+	}
+	return c.run(cmd, reader)
+}
+
+func (c *Client) run(cmd string, stdin io.Reader) (string, error) {
 	session, err := c.client.NewSession()
 	if err != nil {
 		return "", fmt.Errorf("creating SSH session: %w", err)
@@ -110,6 +124,7 @@ func (c *Client) Run(cmd string) (string, error) {
 	defer session.Close()
 
 	var stdout, stderr bytes.Buffer
+	session.Stdin = stdin
 	session.Stdout = &stdout
 	session.Stderr = &stderr
 

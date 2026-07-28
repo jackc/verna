@@ -10,9 +10,9 @@ completed phases in PLAN.md.
 - [x] Phase 2: route/state consistency and scoped sync
 - [x] Phase 3: official package foundation and automatic updates
 - [x] Phases 4–5: transactional custom binary upgrade and rollback
-- [ ] Phase 6: build manifest and hosted download API
-- [ ] Phase 7: online update checks
-- [ ] Phase 8: concurrency control
+- [x] Phase 6: build manifest and hosted download API
+- [x] Phase 7: online update checks
+- [x] Phase 8: concurrency control
 
 ## Context
 

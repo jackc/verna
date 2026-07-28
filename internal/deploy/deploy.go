@@ -25,6 +25,7 @@ type DeployConfig struct {
 	ReleaseID           string
 	CaddyHandleTemplate string // validated caddy handle template content
 	Meta                server.StateMetadata
+	StateLock           *server.StateLock
 }
 
 type DeployResult struct {
@@ -35,6 +36,9 @@ type DeployResult struct {
 }
 
 func Deploy(cfg DeployConfig) (*DeployResult, error) {
+	if cfg.StateLock == nil {
+		return nil, fmt.Errorf("server state lock is required for deploy")
+	}
 	app := cfg.State.Apps[cfg.AppName]
 
 	// Step 1: Determine target slot.
@@ -138,7 +142,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 			return nil, fmt.Errorf("setup script failed, deploy aborted: %w", err)
 		}
 		app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
-		if err := server.WriteState(cfg.Client, cfg.RootDir, cfg.State, cfg.Meta); err != nil {
+		if err := cfg.StateLock.WriteState(cfg.RootDir, cfg.State, cfg.Meta); err != nil {
 			fmt.Printf("  Warning: failed to write state after setup script: %v\n", err)
 		}
 	}
@@ -198,7 +202,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		slot.CaddyHandleTemplate = cfg.CaddyHandleTemplate
 		app.Slots[targetSlot] = slot
 		app.ActiveSlot = targetSlot
-		if err := server.WriteState(cfg.Client, cfg.RootDir, cfg.State, cfg.Meta); err != nil {
+		if err := cfg.StateLock.WriteState(cfg.RootDir, cfg.State, cfg.Meta); err != nil {
 			app.Slots[targetSlot] = previousTargetState
 			app.ActiveSlot = activeSlot
 			cfg.State.LastModifiedBy = previousLastModifiedBy

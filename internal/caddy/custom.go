@@ -235,8 +235,10 @@ func ValidateCustomInstallTransition(state *server.CaddyState, observed Lifecycl
 		}
 		return nil
 	case server.CaddyManagementCustom:
-		if state.Desired == nil || state.Desired.Source != server.CaddySourceBinary {
-			return fmt.Errorf("custom-managed Caddy is not configured for uploaded binary artifacts")
+		if state.Desired == nil ||
+			(state.Desired.Source != server.CaddySourceBinary &&
+				state.Desired.Source != server.CaddySourceDownloadAPI) {
+			return fmt.Errorf("custom-managed Caddy is missing custom artifact desired state")
 		}
 		return nil
 	default:
