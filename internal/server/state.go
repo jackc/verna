@@ -18,6 +18,7 @@ const DefaultStartPort = 18001
 type StateMetadata struct {
 	Verna    string `json:"verna"`
 	Username string `json:"username"`
+	Actor    string `json:"actor,omitempty"`
 }
 
 type ServerState struct {

@@ -19,6 +19,19 @@ package auto-updates, scoped route sync, transactional custom binary
 install/upgrade/rollback, build manifests, hosted downloads, update checks, and
 concurrency control are implemented.
 
+Structured action auditing is complete. Every mutating server/app operation
+writes best-effort paired start/finish records over the root-owned,
+reference-counted SSH transport using native journald fields and stable
+action/operation IDs. The command and audit lifecycle use separate leases, so
+completion remains writable after command cleanup without a second SSH
+handshake. Logical actor identity is shared with state revisions and Caddy
+receipts; secret-bearing inputs are omitted or fingerprinted. Catchable
+interruptions at the hidden environment prompt attempt a canceled completion;
+an unmatched start denotes an interrupted client with an unknown outcome.
+`server audit` provides allowlisted filters, trusted-root provenance matching,
+and JSON/follow output, while journald retention and tamper-resistance remain
+host policy.
+
 ## Remaining work
 
 ### 1. Active release pointer

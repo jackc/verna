@@ -49,6 +49,8 @@ Global flags:
 - `--ssh-user` — SSH user (default: root)
 - `--ssh-port` — SSH port (default: 22)
 - `--ssh-key-file` — path to SSH private key (optional, also tries SSH agent)
+- `--actor` — logical operator identity written to state and audit events
+  (defaults to the local OS username)
 
 All global flags support `VERNA_` environment variable equivalents (e.g. `VERNA_SSH_HOST`). The `--app` flag supports `VERNA_APP`.
 
@@ -61,6 +63,15 @@ The server state file `/var/lib/verna/verna.json` tracks all app configuration a
 State files created before Caddy ownership tracking are migrated conservatively: the Caddy installation and any already-referenced HTTP servers are treated as externally managed. Reading status never changes this state.
 
 Port pairs are auto-assigned during `app init`. Environment variables are managed via `verna app env set` and written to each slot's `.verna/env/runtime.env` automatically.
+
+Every state revision records both the local client username and the logical
+actor. For interactive use they are normally identical. CI should set a stable
+service identity while retaining the runner account separately:
+
+```sh
+VERNA_ACTOR=production-release-pipeline \
+  verna --ssh-host myserver app --app myapp deploy myapp.tar.gz
+```
 
 ## Application contract
 
@@ -315,11 +326,97 @@ verna --ssh-host myserver server doctor
 ```
 
 Verifies that the server has all required prerequisites: systemd, Caddy
-running with its admin API, and curl. It also checks
+running with its admin API, curl, `journalctl`, and native structured input
+support in `logger --journald`. It also checks
 selected-versus-running Caddy binary drift and, for Verna-managed modes, the
 installed package, active stable repository, `unattended-upgrades`, periodic
 configuration, apt timers, and allowed Caddy origin. `doctor` is offline and
 does not query upstream releases.
+
+### Audit mutating actions
+
+Every mutating Verna command makes a best-effort attempt to write paired
+`started` and `finished` records to the target server's system journal over a
+root-owned SSH transport shared with the command. Both records share a UUID
+operation ID. Completion records use `success`, `failure`, or `canceled`;
+declining an app deletion or a Caddy prune confirmation is recorded as
+canceled. Read-only commands, including `server caddy sync --dry-run`, do not
+produce audit records.
+
+An unavailable SSH audit connection, journald, or `logger --journald` produces
+a warning on stderr. It never blocks, rolls back, or changes the result of the
+requested action. The root retains its transport lease until after the
+command's lease and state locks have closed, so the completion record can still
+be written without opening a second authenticated SSH connection.
+
+Catchable termination signals received while Verna is waiting at the hidden
+`app env set KEY` prompt restore the terminal and make a best-effort canceled
+completion write before exit. Abrupt termination, including `SIGKILL`, a client
+crash, or loss of connectivity, can still leave a `started` record without a
+matching `finished` record; treat that as an interrupted operation whose final
+outcome is unknown.
+
+Query the audit stream without exposing arbitrary `journalctl` passthrough
+arguments:
+
+```sh
+# Latest 50 records, with no pager
+verna --ssh-host myserver server audit
+
+# One app/action and time range
+verna --ssh-host myserver server audit \
+  --app myapp --actor production-release-pipeline \
+  --action app.deploy --phase finished --outcome failure \
+  --since 2026-07-29T00:00:00Z --until "2 hours ago"
+
+# Both records for a known operation
+verna --ssh-host myserver server audit \
+  --operation-id 2d018bcb-9c65-4ed9-8712-b07d4ca0dba8
+
+# Follow native journal JSON lines
+verna --ssh-host myserver server audit --json --follow
+```
+
+Supported filters are `--app`, `--action`, `--actor`, `--phase`, `--outcome`,
+`--operation-id`, `--since`, and `--until`; `-n` controls the number of initial
+records and `-f` follows. Times accept RFC3339,
+`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or constrained relative forms such as
+`2 hours ago`.
+
+Queries always require journald's trusted `_UID=0` metadata in addition to the
+Verna fields, so records submitted by unprivileged local users are excluded.
+The stable journal fields are:
+
+| Field | Meaning |
+|-------|---------|
+| `_UID=0` | Trusted journald metadata proving the sender ran as root |
+| `SYSLOG_IDENTIFIER=verna` | Verna audit stream identifier |
+| `MESSAGE_ID=6e9f1f3b79e94fbebf89c8f72e6dfe76` | Stable Verna action event ID |
+| `VERNA_EVENT_SCHEMA=1` | Event schema version |
+| `VERNA_OPERATION_ID` | UUID shared by the start and finish records |
+| `VERNA_ACTION` | Stable action name such as `app.deploy` |
+| `VERNA_PHASE` | `started` or `finished` |
+| `VERNA_OUTCOME` | Completion result: `success`, `failure`, or `canceled` |
+| `VERNA_ACTOR` | Logical identity from `--actor` / `VERNA_ACTOR` |
+| `VERNA_CLIENT_USERNAME` | Local OS username running the CLI |
+| `VERNA_VERSION` | Verna client version |
+| `VERNA_APP` | Application name, when the action is app-scoped |
+| `VERNA_STATE_REVISION_BEFORE`, `VERNA_STATE_REVISION_AFTER` | Optional authoritative state revisions |
+| `VERNA_DETAILS` | Optional deterministic, single-line JSON with safe action details |
+
+Audit records never contain raw CLI arguments, SSH commands, environment
+values, setup-script or systemd drop-in contents, local artifact paths, or raw
+error strings. Environment operations record key names only. Potentially
+secret-bearing exec arguments, Caddy templates, scripts, drop-ins, and module
+lists are represented only by counts and SHA-256 hashes. Safe operational
+values may include domains, in-artifact executable and health paths, health
+settings, resource limits, releases, slots, ports, and Caddy lifecycle
+metadata.
+
+This trail is operational visibility, not an immutable security ledger.
+Journal retention, persistent storage, forwarding, sealing, administrator
+access, and tamper resistance remain host policy. A root administrator can
+alter or remove local journal data.
 
 ### Initialize an app
 
@@ -546,6 +643,8 @@ Releases are immutable. Slots are symlinks. Rollback is a symlink swap.
 - **Caddy** running with the admin API enabled (default on `localhost:2019`)
 - **Root SSH access** from your local machine to the server
 - **curl** on the server (used for health checks in `status`)
+- **journalctl** and util-linux **logger** with `--journald` support (used for
+  structured action auditing)
 
 ## Artifact format
 
@@ -561,7 +660,8 @@ mkdir -p dist/bin
 GOOS=linux GOARCH=amd64 go build -o dist/bin/myapp .
 cp -r templates dist/templates  # include extra files as needed
 tar czf myapp.tar.gz -C dist .
-verna --ssh-host myserver app --app myapp deploy myapp.tar.gz
+VERNA_ACTOR=production-release-pipeline \
+  verna --ssh-host myserver app --app myapp deploy myapp.tar.gz
 ```
 
 ## Design decisions

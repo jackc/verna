@@ -16,7 +16,7 @@ func newSetupCmd() *cobra.Command {
 }
 
 func newSetupRunCmd() *cobra.Command {
-	return &cobra.Command{
+	return markAudited(&cobra.Command{
 		Use:   "run",
 		Short: "Run the app's setup script now",
 		Long:  "Runs the configured setup script as root on the server, regardless of whether its content changed since the last run, and re-stamps the run hash on success. Useful for re-provisioning after manual host changes.",
@@ -27,7 +27,7 @@ func newSetupRunCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -66,5 +66,5 @@ func newSetupRunCmd() *cobra.Command {
 			fmt.Println("Setup script succeeded.")
 			return nil
 		},
-	}
+	}, "app.setup.run")
 }

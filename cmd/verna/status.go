@@ -20,7 +20,7 @@ func newStatusCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}

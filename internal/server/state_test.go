@@ -264,6 +264,11 @@ func TestWriteStateCASRejectsAStaleConcurrentSnapshot(t *testing.T) {
 
 func TestMarshalParseRoundTrip(t *testing.T) {
 	state := NewServerState()
+	state.LastModifiedBy = &StateMetadata{
+		Verna:    "v1.0.0",
+		Username: "runner",
+		Actor:    "production-release-pipeline",
+	}
 	state.Apps["testapp"] = &AppState{
 		Domains:            []string{"test.example.com"},
 		HealthCheckPath:    "/health",
@@ -299,6 +304,9 @@ func TestMarshalParseRoundTrip(t *testing.T) {
 
 	if parsed.NextPort != state.NextPort {
 		t.Errorf("NextPort: expected %d, got %d", state.NextPort, parsed.NextPort)
+	}
+	if parsed.LastModifiedBy == nil || *parsed.LastModifiedBy != *state.LastModifiedBy {
+		t.Errorf("LastModifiedBy: expected %#v, got %#v", state.LastModifiedBy, parsed.LastModifiedBy)
 	}
 
 	app, ok := parsed.Apps["testapp"]
@@ -336,6 +344,23 @@ func TestMarshalParseRoundTrip(t *testing.T) {
 	}
 	if green.Release != "" {
 		t.Errorf("green release: expected empty, got %s", green.Release)
+	}
+}
+
+func TestParseStateMetadataWithoutActor(t *testing.T) {
+	state, err := Parse([]byte(`{
+		"revision": 1,
+		"next_port": 18001,
+		"apps": {},
+		"last_modified_by": {"verna": "v0.7.0", "username": "operator"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.LastModifiedBy == nil ||
+		state.LastModifiedBy.Username != "operator" ||
+		state.LastModifiedBy.Actor != "" {
+		t.Fatalf("legacy metadata did not parse backward-compatibly: %#v", state.LastModifiedBy)
 	}
 }
 

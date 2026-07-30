@@ -12,7 +12,7 @@ import (
 )
 
 func newRollbackCmd() *cobra.Command {
-	return &cobra.Command{
+	return markAudited(&cobra.Command{
 		Use:   "rollback",
 		Short: "Roll back to the previous deployment slot",
 		Long:  "Restarts the inactive slot, health checks it, switches Caddy traffic, and stops the old slot.",
@@ -23,7 +23,7 @@ func newRollbackCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -159,5 +159,5 @@ func newRollbackCmd() *cobra.Command {
 			fmt.Printf("  Port:     %d\n", target.Port)
 			return nil
 		},
-	}
+	}, "app.rollback")
 }

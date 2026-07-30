@@ -145,7 +145,7 @@ func newAppInitCmd() *cobra.Command {
 			}
 
 			// Connect to server.
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -313,7 +313,7 @@ func newAppInitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%)")
 	cmd.Flags().StringVar(&caddyServer, "caddy-server", "", "name of existing Caddy HTTP server to add routes to (auto-detected if only one exists)")
 
-	return cmd
+	return markAudited(cmd, "app.init")
 }
 
 func newAppDeleteCmd() *cobra.Command {
@@ -330,7 +330,7 @@ func newAppDeleteCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -366,6 +366,7 @@ func newAppDeleteCmd() *cobra.Command {
 				reader := bufio.NewReader(os.Stdin)
 				answer, _ := reader.ReadString('\n')
 				if strings.TrimSpace(strings.ToLower(answer)) != "y" {
+					markAuditCanceled(cmd)
 					fmt.Println("Aborted.")
 					return nil
 				}
@@ -414,5 +415,5 @@ func newAppDeleteCmd() *cobra.Command {
 
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip confirmation prompt")
 
-	return cmd
+	return markAudited(cmd, "app.delete")
 }

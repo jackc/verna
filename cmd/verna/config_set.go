@@ -85,7 +85,7 @@ func newConfigSetCmd() *cobra.Command {
 				setupScript = string(content)
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -306,7 +306,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().StringVar(&systemdDropInPath, "systemd-dropin-path", "", "local path to a systemd drop-in file extending the app's unit; empty string removes the drop-in")
 	cmd.Flags().StringVar(&setupScriptPath, "setup-script-path", "", "local path to a host provisioning script run as root on the server; empty string removes the script")
 
-	return cmd
+	return markAudited(cmd, "app.config.set")
 }
 
 // displayValue renders a possibly-empty setting value for output.

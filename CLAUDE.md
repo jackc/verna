@@ -25,6 +25,30 @@ Server connection is specified via CLI flags (`--ssh-host`, `--ssh-user`, `--ssh
 ### SSH transport
 All server operations use `golang.org/x/crypto/ssh`. File uploads stream tarballs into remote commands (no SFTP). State file reads/writes use `cat` and write-to-temp-then-rename over SSH.
 
+### Structured action audit trail
+Every mutating command is marked with a stable action name. Root command
+orchestration opens one SSH transport after global defaults resolve, writes
+best-effort paired native structured journald events with `logger --journald`, and gives
+the command a reference-counted lease on that same transport. The root lease
+stays alive until after command-local cleanup, allowing the finish event to be
+written without a second SSH handshake. Audit failures warn but never affect
+the requested operation. Declined confirmations finish as canceled; read-only
+commands and `server caddy sync --dry-run` are not audited.
+
+Catchable signals at the hidden environment-value prompt restore the terminal
+and attempt a canceled finish before exit. An unmatched started event means the
+client terminated or lost connectivity before it could record a known outcome;
+crashes and `SIGKILL` cannot be paired reliably.
+
+Events never include raw command arguments, SSH commands, environment values,
+local artifact paths, script/drop-in contents, or raw error strings.
+Potentially secret-bearing content uses only counts and SHA-256 fingerprints.
+`--actor` / `VERNA_ACTOR` supplies the logical identity (defaulting to the
+local OS username), while the local username is retained separately in both
+audit events and backward-compatible state metadata. Query construction for
+`server audit` is allowlisted and shell-quoted; it has no journalctl
+passthrough and always matches journald's trusted `_UID=0` metadata.
+
 ### Blue/green slots
 Each app has two slots (blue/green) with auto-assigned ports. Slots are symlinks under `/var/lib/verna/apps/<app>/slots/` pointing to immutable release directories under `releases/`. Rollback is a symlink swap + service restart.
 
@@ -65,7 +89,11 @@ Value quoting in `internal/server/env.go` targets systemd's env-file parser, whi
 `server caddy sync` treats state as desired route configuration. It performs a full read/classification before mutation, refuses other-slot ambiguity, health-checks state-declared active deployments, and changes only exact expected route IDs. A missing server is bootstrapped only from a Verna-owned provenance record. Mutations use Caddy ETags with `If-Match` and bounded HTTP 412 retries. Stale reserved IDs are deleted only with explicit `--prune` confirmation.
 
 ### CLI
-Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`, `server caddy {status,sync,install,adopt,upgrade,rollback}`, `app init`, `app list`, `app config {list,get,set}`, `app env {list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, `logs`, `prune`.
+Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`,
+`server audit`, `server caddy {status,sync,install,adopt,upgrade,rollback}`,
+`app init`, `app list`, `app config {list,get,set}`, `app env
+{list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, and
+`logs`.
 
 ## Key Design Constraints
 

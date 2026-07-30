@@ -34,7 +34,7 @@ Extra arguments after -- are passed through to journalctl:
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}

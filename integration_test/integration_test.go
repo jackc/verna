@@ -40,6 +40,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/verna/internal/ssh"
 )
@@ -1174,6 +1175,152 @@ exec /usr/bin/caddy.default "$@"
 			t.Fatalf("status mentions setup script after clearing: %s", out)
 		}
 		checkHealthy("after setup script changes")
+	})
+	if t.Failed() {
+		return
+	}
+
+	// StructuredAudit — exercise successful state/configuration operations, a
+	// failed mutation, and a declined confirmation under a unique logical
+	// actor. Verify pairing and that a supplied env secret never reaches the
+	// journal.
+	t.Run("StructuredAudit", func(t *testing.T) {
+		actor := fmt.Sprintf("verna-integration-audit-%d", time.Now().UnixNano())
+		secret := "VERNA_AUDIT_SECRET_MUST_NOT_APPEAR"
+		actorArgs := []string{"--actor", actor}
+
+		runVernaOK(t, append(actorArgs,
+			"app", "--app", testAppName, "env", "set", "AUDIT_SECRET="+secret,
+		)...)
+		runVernaOK(t, append(actorArgs,
+			"app", "--app", testAppName, "config", "set", "--health-check-timeout", "21",
+		)...)
+		runVernaOK(t, append(actorArgs,
+			"app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath,
+			testAppTarball,
+		)...)
+
+		runVernaFail(t, append(actorArgs,
+			"app", "--app", testAppName, "deploy", filepath.Join(tmpDir, "missing-secret-artifact.tar.gz"),
+		)...)
+		out := runVernaOK(t, append(actorArgs,
+			"app", "--app", testAppName, "delete",
+		)...)
+		if !strings.Contains(out, "Aborted.") {
+			t.Fatalf("delete confirmation was not canceled: %s", out)
+		}
+
+		const expectedRecordCount = 10
+		var raw string
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			raw = runVernaOK(
+				t,
+				"server", "audit",
+				"--app", testAppName,
+				"--actor", actor,
+				"--json",
+				"-n", "20",
+			)
+			trimmed := strings.TrimSpace(raw)
+			recordCount := 0
+			if trimmed != "" {
+				recordCount = strings.Count(trimmed, "\n") + 1
+			}
+			if recordCount >= expectedRecordCount {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf(
+					"audit journal exposed %d/%d expected records before timeout:\n%s",
+					recordCount,
+					expectedRecordCount,
+					raw,
+				)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if strings.Contains(raw, secret) {
+			t.Fatalf("environment secret leaked into audit output:\n%s", raw)
+		}
+
+		type auditRecord struct {
+			Actor          string `json:"VERNA_ACTOR"`
+			OperationID    string `json:"VERNA_OPERATION_ID"`
+			Action         string `json:"VERNA_ACTION"`
+			Phase          string `json:"VERNA_PHASE"`
+			Outcome        string `json:"VERNA_OUTCOME"`
+			Details        string `json:"VERNA_DETAILS"`
+			RevisionBefore string `json:"VERNA_STATE_REVISION_BEFORE"`
+			RevisionAfter  string `json:"VERNA_STATE_REVISION_AFTER"`
+		}
+		var records []auditRecord
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+			var record auditRecord
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("parsing audit JSON line: %v\n%s", err, line)
+			}
+			if record.Actor != actor {
+				t.Fatalf("actor-filtered query returned actor %q, want %q", record.Actor, actor)
+			}
+			records = append(records, record)
+		}
+
+		byOperation := make(map[string][]auditRecord)
+		for _, record := range records {
+			byOperation[record.OperationID] = append(byOperation[record.OperationID], record)
+		}
+		expected := map[string]string{
+			"app.env.set":    "success",
+			"app.config.set": "success",
+			"app.deploy":     "failure", // one deploy succeeds and one fails
+			"app.delete":     "canceled",
+		}
+		seenActions := make(map[string]map[string]bool)
+		var queryOperationID string
+		for operationID, pair := range byOperation {
+			if len(pair) != 2 {
+				t.Fatalf("operation %s has %d records, want 2: %#v", operationID, len(pair), pair)
+			}
+			phases := map[string]bool{pair[0].Phase: true, pair[1].Phase: true}
+			if !phases["started"] || !phases["finished"] {
+				t.Fatalf("operation %s is not a start/finish pair: %#v", operationID, pair)
+			}
+			var finished auditRecord
+			if pair[0].Phase == "finished" {
+				finished = pair[0]
+			} else {
+				finished = pair[1]
+			}
+			if finished.Details == "" {
+				t.Errorf("operation %s has no safe structured details", operationID)
+			}
+			if finished.RevisionBefore == "" || finished.RevisionAfter == "" {
+				t.Errorf("operation %s is missing state revisions: %#v", operationID, finished)
+			}
+			if seenActions[finished.Action] == nil {
+				seenActions[finished.Action] = make(map[string]bool)
+			}
+			seenActions[finished.Action][finished.Outcome] = true
+			if queryOperationID == "" {
+				queryOperationID = operationID
+			}
+		}
+		for action, outcome := range expected {
+			if !seenActions[action][outcome] {
+				t.Errorf("missing %s audit outcome %s in %#v", action, outcome, records)
+			}
+		}
+		if !seenActions["app.deploy"]["success"] {
+			t.Errorf("missing successful deploy audit in %#v", records)
+		}
+
+		operationRaw := runVernaOK(t,
+			"server", "audit", "--operation-id", queryOperationID, "--json", "-n", "10")
+		if strings.Count(strings.TrimSpace(operationRaw), "\n")+1 != 2 {
+			t.Fatalf("operation ID query did not return one pair:\n%s", operationRaw)
+		}
 	})
 	if t.Failed() {
 		return

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 )
@@ -14,8 +15,10 @@ func isTerminal(fd int) bool {
 }
 
 // readPassword reads a single line from fd with terminal echo disabled. The
-// trailing newline is not included in the result.
-func readPassword(fd int) (string, error) {
+// trailing newline is not included in the result. onSignal runs after terminal
+// state is restored and before the process exits for a catchable termination
+// signal.
+func readPassword(fd int, onSignal func(os.Signal)) (string, error) {
 	// term.ReadPassword restores the terminal when it returns, but not when the
 	// process is killed mid-read. Without this, Ctrl-C at the prompt would leave
 	// the user's shell with echo turned off.
@@ -39,11 +42,30 @@ func readPassword(fd int) (string, error) {
 		close(sigCh)
 	}()
 	go func() {
-		for range sigCh {
-			term.Restore(fd, oldState)
-			os.Stderr.WriteString("\n")
-			os.Exit(1)
+		sig, ok := <-sigCh
+		if !ok {
+			return
 		}
+		_ = term.Restore(fd, oldState)
+		_, _ = os.Stderr.WriteString("\n")
+		if onSignal != nil {
+			// Audit cleanup is best effort on termination; an unreachable
+			// server must not prevent the local process from exiting.
+			done := make(chan struct{})
+			go func() {
+				onSignal(sig)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		exitCode := 1
+		if number, ok := sig.(syscall.Signal); ok {
+			exitCode = 128 + int(number)
+		}
+		os.Exit(exitCode)
 	}()
 
 	line, err := term.ReadPassword(fd)

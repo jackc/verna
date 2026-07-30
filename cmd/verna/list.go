@@ -20,7 +20,7 @@ func newAppListCmd() *cobra.Command {
 		Long:  "Lists every app registered in verna.json with its domains and current deployment. Per-app service and health detail is available from `verna app status`.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}

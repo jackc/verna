@@ -100,7 +100,7 @@ func parseEnvSetArgs(args []string) ([]envAssignment, error) {
 // read to EOF, which makes the command pipeline-friendly:
 //
 //	pass show myapp/db-url | verna app env set DATABASE_URL
-func resolveStdinValues(assignments []envAssignment) error {
+func resolveStdinValues(cmd *cobra.Command, assignments []envAssignment) error {
 	stdinFd := int(os.Stdin.Fd())
 	tty := isTerminal(stdinFd)
 
@@ -127,7 +127,9 @@ func resolveStdinValues(assignments []envAssignment) error {
 		var val string
 		if tty {
 			fmt.Fprintf(os.Stderr, "Value for %s: ", assignments[i].key)
-			v, err := readPassword(stdinFd)
+			v, err := readPassword(stdinFd, func(os.Signal) {
+				cancelAndFinishAudit(cmd)
+			})
 			fmt.Fprintln(os.Stderr)
 			if err != nil {
 				return fmt.Errorf("reading value for %s: %w", assignments[i].key, err)
@@ -175,7 +177,7 @@ func newEnvListCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -217,7 +219,7 @@ func newEnvGetCmd() *cobra.Command {
 			}
 			key := args[0]
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -245,7 +247,7 @@ func newEnvGetCmd() *cobra.Command {
 }
 
 func newEnvSetCmd() *cobra.Command {
-	return &cobra.Command{
+	return markAudited(&cobra.Command{
 		Use:   "set KEY=VAL|KEY [...]",
 		Short: "Set one or more environment variables",
 		Long: `Sets environment variables and restarts the active slot if deployed.
@@ -265,17 +267,18 @@ Only one bare KEY may be given when stdin is not a terminal.`,
 				return err
 			}
 
-			// Resolve values before connecting so a bad argument or an
-			// abandoned prompt costs nothing.
+			// Resolve values before borrowing the command transport or taking
+			// the state lock. Root orchestration may already hold the audit
+			// transport and have recorded the started event.
 			assignments, err := parseEnvSetArgs(args)
 			if err != nil {
 				return err
 			}
-			if err := resolveStdinValues(assignments); err != nil {
+			if err := resolveStdinValues(cmd, assignments); err != nil {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -311,11 +314,11 @@ Only one bare KEY may be given when stdin is not a terminal.`,
 
 			return syncEnvToActiveSlot(client, defaultRootDir, appName, app)
 		},
-	}
+	}, "app.env.set")
 }
 
 func newEnvUnsetCmd() *cobra.Command {
-	return &cobra.Command{
+	return markAudited(&cobra.Command{
 		Use:   "unset KEY [KEY2 ...]",
 		Short: "Remove one or more environment variables",
 		Long:  "Removes environment variables and restarts the active slot if deployed.",
@@ -333,7 +336,7 @@ func newEnvUnsetCmd() *cobra.Command {
 				}
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -370,7 +373,7 @@ func newEnvUnsetCmd() *cobra.Command {
 
 			return syncEnvToActiveSlot(client, defaultRootDir, appName, app)
 		},
-	}
+	}, "app.env.unset")
 }
 
 func lookupApp(state *server.ServerState, appName string) (*server.AppState, error) {

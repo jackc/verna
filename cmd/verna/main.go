@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"os/user"
 	"strings"
 
+	"github.com/jackc/verna/internal/audit"
 	"github.com/jackc/verna/internal/caddy"
 	"github.com/jackc/verna/internal/server"
 	"github.com/spf13/cobra"
@@ -24,9 +24,18 @@ var (
 	flagSSHUser    string
 	flagSSHPort    int
 	flagSSHKeyFile string
+	flagActor      string
 )
 
 func main() {
+	rootCmd := newRootCmd()
+	if err := executeRootCommand(rootCmd); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func newRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "verna",
 		Short:         "Systemd-native blue/green deployment tool",
@@ -38,9 +47,18 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&flagSSHUser, "ssh-user", "root", "SSH user (env: VERNA_SSH_USER)")
 	rootCmd.PersistentFlags().IntVar(&flagSSHPort, "ssh-port", 22, "SSH port (env: VERNA_SSH_PORT)")
 	rootCmd.PersistentFlags().StringVar(&flagSSHKeyFile, "ssh-key-file", "", "path to SSH private key (env: VERNA_SSH_KEY_FILE)")
+	rootCmd.PersistentFlags().StringVar(&flagActor, "actor", localClientUsername(), "logical actor recorded in state and audit events (env: VERNA_ACTOR)")
 
-	rootCmd.PersistentPreRun = func(cmd *cobra.Command, args []string) {
+	lifecycle := withAuditLifecycle(rootCmd)
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		applyEnvDefaults(cmd)
+		if shouldAuditCommand(cmd) {
+			if err := audit.ValidateActor(flagActor); err != nil {
+				return fmt.Errorf("invalid --actor: %w", err)
+			}
+		}
+		lifecycle.start(cmd, args)
+		return nil
 	}
 
 	serverCmd := &cobra.Command{
@@ -50,6 +68,7 @@ func main() {
 	serverCmd.AddCommand(newServerInitCmd())
 	serverCmd.AddCommand(newServerDoctorCmd())
 	serverCmd.AddCommand(newServerCaddyCmd())
+	serverCmd.AddCommand(newServerAuditCmd())
 
 	appCmd := newAppCmd()
 	appCmd.AddCommand(newAppInitCmd())
@@ -90,10 +109,15 @@ func main() {
 		},
 	})
 
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	return rootCmd
+}
+
+func executeRootCommand(rootCmd *cobra.Command) error {
+	err := rootCmd.Execute()
+	if lifecycle := commandAuditLifecycle(rootCmd); lifecycle != nil {
+		lifecycle.finish(err)
 	}
+	return err
 }
 
 // ensureCaddyHandleTemplateFile checks if the caddy handle template file exists
@@ -157,13 +181,10 @@ func ensureCaddyHandleTemplateFile(path string) (string, error) {
 }
 
 func newStateMetadata() server.StateMetadata {
-	username := "unknown"
-	if u, err := user.Current(); err == nil {
-		username = u.Username
-	}
 	return server.StateMetadata{
 		Verna:    version,
-		Username: username,
+		Username: localClientUsername(),
+		Actor:    flagActor,
 	}
 }
 
@@ -176,12 +197,19 @@ func applyEnvDefaults(cmd *cobra.Command) {
 		{"ssh-user", "VERNA_SSH_USER"},
 		{"ssh-port", "VERNA_SSH_PORT"},
 		{"ssh-key-file", "VERNA_SSH_KEY_FILE"},
+		{"actor", "VERNA_ACTOR"},
 		{"app", "VERNA_APP"},
 		{"caddy-handle-template-path", "VERNA_CADDY_HANDLE_TEMPLATE_PATH"},
 	}
 
 	for _, ef := range envFlags {
 		f := cmd.Flags().Lookup(ef.flag)
+		// `server audit --actor` is a query filter that deliberately shadows
+		// the global logical-actor flag. VERNA_ACTOR remains the default for the
+		// global flag; it must not silently narrow read-only audit queries.
+		if ef.flag == "actor" {
+			f = cmd.Root().PersistentFlags().Lookup(ef.flag)
+		}
 		if f == nil || f.Changed {
 			continue
 		}

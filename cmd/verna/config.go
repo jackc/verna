@@ -26,7 +26,7 @@ func newConfigListCmd() *cobra.Command {
 				return err
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -79,7 +79,7 @@ func newConfigGetCmd() *cobra.Command {
 
 			key := args[0]
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}

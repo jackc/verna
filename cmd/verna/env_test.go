@@ -122,7 +122,7 @@ func TestResolveStdinValues(t *testing.T) {
 		{key: "A", val: "1"},
 		{key: "SECRET_KEY", fromStdin: true},
 	}
-	if err := resolveStdinValues(assignments); err != nil {
+	if err := resolveStdinValues(nil, assignments); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if assignments[0].val != "1" {
@@ -137,21 +137,21 @@ func TestResolveStdinValuesErrors(t *testing.T) {
 	// Two bare keys cannot be split out of a single undelimited stream.
 	withStdin(t, "one\ntwo\n")
 	twoBare := []envAssignment{{key: "A", fromStdin: true}, {key: "B", fromStdin: true}}
-	if err := resolveStdinValues(twoBare); err == nil {
+	if err := resolveStdinValues(nil, twoBare); err == nil {
 		t.Error("two bare keys with piped stdin: expected error, got nil")
 	}
 
 	// A multi-line value would corrupt runtime.env.
 	withStdin(t, "line1\nline2\n")
 	multiline := []envAssignment{{key: "A", fromStdin: true}}
-	if err := resolveStdinValues(multiline); err == nil {
+	if err := resolveStdinValues(nil, multiline); err == nil {
 		t.Error("multi-line piped value: expected error, got nil")
 	}
 
 	// Empty stdin must not silently wipe the variable; KEY= says that.
 	withStdin(t, "")
 	empty := []envAssignment{{key: "SECRET_KEY", fromStdin: true}}
-	if err := resolveStdinValues(empty); err == nil {
+	if err := resolveStdinValues(nil, empty); err == nil {
 		t.Error("empty piped stdin: expected error, got nil")
 	}
 }

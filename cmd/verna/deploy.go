@@ -47,7 +47,7 @@ func newDeployCmd() *cobra.Command {
 			}
 
 			// Connect to server and read app config.
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -103,5 +103,5 @@ func newDeployCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&caddyHandleTemplatePath, "caddy-handle-template-path", defaultCaddyHandleTemplatePath, "local path to the Caddy handle template file")
 
-	return cmd
+	return markAudited(cmd, "app.deploy")
 }

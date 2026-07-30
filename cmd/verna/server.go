@@ -42,6 +42,22 @@ func checkPrerequisites(client *ssh.Client) []checkResult {
 		results = append(results, checkResult{"curl", true, "found"})
 	}
 
+	// journald query support
+	if output, err := client.Run("journalctl --version"); err != nil {
+		results = append(results, checkResult{"journalctl", false, "journalctl not found in PATH"})
+	} else {
+		version := strings.SplitN(strings.TrimSpace(output), "\n", 2)[0]
+		results = append(results, checkResult{"journalctl", true, version})
+	}
+
+	// logger advertises --journald when it supports native structured input.
+	// Reading --help verifies capability without adding a probe record.
+	if _, err := client.Run("logger --help | grep -q -- '--journald'"); err != nil {
+		results = append(results, checkResult{"audit logger", false, "logger --journald is not supported"})
+	} else {
+		results = append(results, checkResult{"audit logger", true, "logger --journald supported"})
+	}
+
 	// caddy
 	if caddyErr := caddy.PingAdminAPI(client); caddyErr != nil {
 		if _, pathErr := client.Run("which caddy"); pathErr != nil {
@@ -66,7 +82,7 @@ func printCheckResults(results []checkResult) {
 	}
 }
 
-func connectToServer() (*ssh.Client, error) {
+func connectFreshToServer() (*ssh.Client, error) {
 	if flagSSHHost == "" {
 		return nil, fmt.Errorf("--ssh-host is required")
 	}
@@ -78,13 +94,34 @@ func connectToServer() (*ssh.Client, error) {
 	})
 }
 
+// connectToServer borrows the root audit transport when one is active. The
+// returned client is an independently closable lease; command-local deferred
+// cleanup releases it while the root lease remains available for the finished
+// audit event.
+func connectToServer(cmd *cobra.Command) (*ssh.Client, error) {
+	if lifecycle := commandAuditLifecycle(cmd); lifecycle != nil &&
+		lifecycle.current != nil && lifecycle.current.connection != nil {
+		connection := lifecycle.current.connection
+		// Retain only verifies local reference-counting state. Probe the
+		// transport after any command-local work so an SSH idle timeout does
+		// not hand the command a lease that cannot open its first session.
+		if _, err := connection.Run("true"); err == nil {
+			if retained, retainErr := connection.Retain(); retainErr == nil {
+				return retained, nil
+			}
+		}
+		return lifecycle.current.reconnect()
+	}
+	return connectFreshToServer()
+}
+
 func newServerInitCmd() *cobra.Command {
-	return &cobra.Command{
+	return markAudited(&cobra.Command{
 		Use:   "init",
 		Short: "Initialize verna on the server",
 		Long:  "Creates the verna directory structure and an empty verna.json on the server.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -103,6 +140,8 @@ func newServerInitCmd() *cobra.Command {
 
 			// Check if verna.json already exists.
 			if _, err := client.Run(fmt.Sprintf("test -f %s/verna.json", defaultRootDir)); err == nil {
+				results := checkPrerequisites(client)
+				printCheckResults(results)
 				fmt.Println("Server already initialized (verna.json exists).")
 				return nil
 			}
@@ -120,7 +159,7 @@ func newServerInitCmd() *cobra.Command {
 			fmt.Printf("Server initialized at %s\n", defaultRootDir)
 			return nil
 		},
-	}
+	}, "server.init")
 }
 
 func newServerDoctorCmd() *cobra.Command {
@@ -128,7 +167,7 @@ func newServerDoctorCmd() *cobra.Command {
 		Use:   "doctor",
 		Short: "Check server prerequisites and setup",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -229,7 +268,7 @@ func newServerCaddyInstallCmd() *cobra.Command {
 				}
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -325,7 +364,7 @@ func newServerCaddyInstallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&source, "source", "", "Caddy source (package, binary, or download-api)")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "local custom Caddy binary")
 	cmd.Flags().StringVar(&manifestPath, "manifest-path", "", "local Caddy build manifest")
-	return cmd
+	return markAudited(cmd, "server.caddy.install")
 }
 
 func newServerCaddyAdoptCmd() *cobra.Command {
@@ -347,7 +386,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 				return fmt.Errorf("Verna-managed Caddy must use %s", caddy.PackageServiceName)
 			}
 
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -428,7 +467,7 @@ func newServerCaddyAdoptCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&management, "management", "", "management mode (package or custom)")
 	cmd.Flags().StringVar(&serviceName, "service", caddy.PackageServiceName, "systemd service unit")
-	return cmd
+	return markAudited(cmd, "server.caddy.adopt")
 }
 
 func newServerCaddyUpgradeCmd() *cobra.Command {
@@ -439,7 +478,7 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 		Short: "Upgrade a Verna-managed package or custom Caddy",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -524,7 +563,7 @@ func newServerCaddyUpgradeCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "local custom Caddy binary")
 	cmd.Flags().StringVar(&manifestPath, "manifest-path", "", "replacement Caddy build manifest")
-	return cmd
+	return markAudited(cmd, "server.caddy.upgrade")
 }
 
 func newServerCaddyRollbackCmd() *cobra.Command {
@@ -534,7 +573,7 @@ func newServerCaddyRollbackCmd() *cobra.Command {
 		Short: "Select the previous retained custom Caddy binary",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -581,7 +620,7 @@ func newServerCaddyRollbackCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "continue rollback when the retained binary cannot validate the current config")
-	return cmd
+	return markAudited(cmd, "server.caddy.rollback")
 }
 
 func acquireCaddyLifecycleLock(client *ssh.Client) (*ssh.Lock, error) {
@@ -819,7 +858,7 @@ func newServerCaddyStatusCmd() *cobra.Command {
 		Short: "Report Caddy ownership, health, versions, modules, and drift",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -858,7 +897,7 @@ func newServerCaddySyncCmd() *cobra.Command {
 		Short: "Reconcile Verna-owned Caddy routes with server state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := connectToServer()
+			client, err := connectToServer(cmd)
 			if err != nil {
 				return err
 			}
@@ -899,6 +938,7 @@ func newServerCaddySyncCmd() *cobra.Command {
 					fmt.Printf("\nPrune %d stale %s route(s)? [y/N] ", len(plan.Stale), caddy.RouteIDPrefix)
 					answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 					if strings.TrimSpace(strings.ToLower(answer)) != "y" {
+						markAuditCanceled(cmd)
 						fmt.Println("Aborted.")
 						return nil
 					}
@@ -926,7 +966,7 @@ func newServerCaddySyncCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "compare and classify routes without changing Caddy")
 	cmd.Flags().BoolVar(&prune, "prune", false, "remove stale routes in Verna's reserved ID namespace")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the pruning confirmation prompt")
-	return cmd
+	return markAudited(cmd, "server.caddy.sync")
 }
 
 func printCaddySyncPlan(plan caddy.SyncPlan, dryRun bool) {
