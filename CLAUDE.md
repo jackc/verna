@@ -25,6 +25,9 @@ Server connection is specified via CLI flags (`--ssh-host`, `--ssh-user`, `--ssh
 ### SSH transport
 All server operations use `golang.org/x/crypto/ssh`. File uploads stream tarballs into remote commands (no SFTP). State file reads/writes use `cat` and write-to-temp-then-rename over SSH.
 
+Each shared transport sends an SSH keepalive every 30 seconds, including
+while a quiet hook runs. Only the final lease stops the keepalive loop.
+
 ### Structured action audit trail
 Every mutating command is marked with a stable action name. Root command
 orchestration opens one SSH transport after global defaults resolve, writes
@@ -73,6 +76,25 @@ so older clients cannot discard timers or reuse a stale active link.
 Before reusing a slot, deploy must repair the active link or fail. Rollback
 restores the recorded target if a failed deploy changed its slot symlink.
 
+### Deploy hook
+`app config set --deploy-hook <path> [--deploy-hook-arg <arg> ...]`
+replaces the command. An empty path clears it. Apps with hooks encode
+`exec_path` as an object containing `web` and `deploy_hook` to keep older
+clients from deploying without the hook. Audit only a command fingerprint.
+The hook template name is `<app>-deploy-hook@.service`. Check for conflicting
+app names on init and configuration.
+
+Deploy checks for a hook still running after an SSH disconnect, protects
+the active link and validates the executable before slot reuse. It installs
+a fresh verified template for every deployment. Wait for the target slot's
+oneshot after pending root setup and before enabling the target web service.
+Use the app policy and literal arguments, with no web drop-in or shell.
+Rollback checks that the hook is idle before repointing the slot but
+never requires the hook executable or runs migrations. Check idleness
+before changing a hook. Retire the old unit after the configuration and
+Caddy update commit. Repeating a clear only cleans up a marked Verna hook.
+App deletion removes the unit and resets failed instances.
+
 ### Artifact tarball
 The deploy command takes a pre-built `.tar.gz` file as its argument. The build system (goreleaser, Makefile, CI script, etc.) is responsible for producing the tarball. Verna uploads it to the server and unpacks it. The executable path is configured as an app-level setting (`--exec-path` on `app init`/`app config set`) and is a relative path within the tarball. After unpacking, Verna validates that the executable exists and is executable on the server.
 
@@ -107,7 +129,7 @@ Verna-managed files within a release/slot directory are stored under a `.verna/`
 - `.verna/caddy-handle-template.json` — the Caddy handle template used for this deployment
 
 ### Deploy state machine
-Deploy targets the inactive slot. It uploads and unpacks the tarball, updates the slot symlink, writes the Caddy template and env file to `.verna/`, reconciles the systemd unit, and runs the app setup script if pending. Deploy and rollback restart the target service and check its health before switching Caddy's upstream via its admin API (localhost:2019). If writing `verna.json` fails, Verna restores the route and stops the new target. Only after `CommitAppSwitch` succeeds do both commands atomically replace `slots/active` and stop the old slot. A link update failure warns and leaves the committed switch in place.
+Deploy targets the inactive slot. It uploads and unpacks the tarball, updates the slot symlink, writes the Caddy template and env file to `.verna/`, reconciles systemd units, runs pending setup and waits for any deploy hook. Deploy and rollback restart the target service and check its health before switching Caddy's upstream via its admin API (localhost:2019). If writing `verna.json` fails, Verna restores the route and stops the new target. Only after `CommitAppSwitch` succeeds do both commands atomically replace `slots/active` and stop the old slot. A link update failure warns and leaves the committed switch in place.
 
 ### Systemd unit as derived state
 The per-app template unit (`<app>@.service`) is generated from the current verna template + app config. `verna.json` stores a `unit_content_hash` per app; every deploy re-renders the unit and, on hash mismatch (template changed in a newer verna, or the app predates stamping), rewrites it (verify + daemon-reload) right before restarting the target slot — so template upgrades are health-check-gated like release upgrades. `systemd.InstallTemplateUnit` is the shared generate/verify/install/reload path used by `app init`, `app config set`, and deploy; `verna status` flags apps whose unit is out of date.

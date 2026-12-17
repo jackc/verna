@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/verna/internal/caddy"
@@ -21,6 +24,8 @@ func newConfigSetCmd() *cobra.Command {
 		healthCheckTimeout int
 		releaseRetention   int
 		execArgs           []string
+		deployHook         string
+		deployHookArgs     []string
 		memoryMax          string
 		cpuQuota           string
 		systemdDropInPath  string
@@ -30,7 +35,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain or --on-demand-tls-ask update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain or --on-demand-tls-ask update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server. --deploy-hook replaces the command and arguments for future deploys without running it or restarting the app.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -40,14 +45,13 @@ func newConfigSetCmd() *cobra.Command {
 
 			// Check that at least one flag was provided.
 			flags := cmd.Flags()
-			if !flags.Changed("on-demand-tls-ask") && !flags.Changed("domain") && !flags.Changed("exec-path") &&
-				!flags.Changed("health-check-path") &&
-				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
-				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") &&
-				!flags.Changed("systemd-dropin-path") && !flags.Changed("setup-script-path") {
-				return fmt.Errorf("no settings to update (use --domain, --on-demand-tls-ask, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, --systemd-dropin-path, or --setup-script-path)")
+			if len(changedConfigFields(cmd)) == 0 {
+				return fmt.Errorf("no settings to update (use --%s)", strings.Join(configFields, ", --"))
 			}
 
+			if err := validateDeployHook(deployHook, deployHookArgs); err != nil {
+				return err
+			}
 			if err := caddy.ValidateAskPath(askPath); err != nil {
 				return err
 			}
@@ -116,6 +120,29 @@ func newConfigSetCmd() *cobra.Command {
 			needCaddyUpdate := false
 			needSystemdUpdate := false
 			needDropInUpdate := false
+
+			removeHookUnit := false
+			if flags.Changed("deploy-hook") {
+				other := appName + systemd.DeployHookSuffix
+				if deployHook != "" && state.Apps[other] != nil {
+					return fmt.Errorf("deploy hook unit conflicts with app %q", other)
+				}
+				removeHookUnit = app.DeployHook != "" && (app.DeployHook != deployHook || !slices.Equal(app.DeployHookArgs, deployHookArgs))
+				if app.DeployHook == "" && deployHook == "" && state.Apps[other] == nil {
+					// Retry cleanup if a previous clear committed but lost its SSH session.
+					removeHookUnit, err = systemd.DeployHookInstalled(client, appName)
+					if err != nil {
+						return err
+					}
+				}
+				if removeHookUnit {
+					if err := systemd.CheckDeployHookIdle(client, appName); err != nil {
+						return err
+					}
+				}
+				app.DeployHook, app.DeployHookArgs = deployHook, deployHookArgs
+				fmt.Printf("  Deploy hook: %s\n", displayValue(deployHook))
+			}
 
 			if flags.Changed("on-demand-tls-ask") {
 				if askPath != "" {
@@ -283,6 +310,14 @@ func newConfigSetCmd() *cobra.Command {
 				return err
 			}
 
+			// Retire the previous command only after the settings commit. A
+			// cleanup failure must not roll Caddy back to pre-commit state.
+			var cleanupErr error
+			if removeHookUnit {
+				if err := systemd.RemoveDeployHook(client, appName); err != nil {
+					cleanupErr = fmt.Errorf("settings were saved, but deploy hook cleanup failed: %w", err)
+				}
+			}
 			if setupErr != nil {
 				fmt.Fprintf(os.Stderr, "\nERROR: the setup script failed: %v\n", setupErr)
 				fmt.Fprintf(os.Stderr, "The script setting was saved; it will be retried on the next deploy, or run it manually with `verna app setup run`.\n")
@@ -290,10 +325,13 @@ func newConfigSetCmd() *cobra.Command {
 			if healthCheckErr != nil {
 				fmt.Fprintf(os.Stderr, "\nERROR: the active slot (%s) is not healthy after the restart: %v\n", app.ActiveSlot, healthCheckErr)
 				fmt.Fprintf(os.Stderr, "The app may be DOWN. Fix the setting with `verna app config set`, or deploy a known-good release with `verna app deploy`. Check `verna app logs` for details.\n")
-				return fmt.Errorf("settings were saved, but the active slot failed its health check")
+				return errors.Join(fmt.Errorf("settings were saved, but the active slot failed its health check"), cleanupErr)
 			}
 			if setupErr != nil {
-				return fmt.Errorf("settings were saved, but the setup script failed")
+				return errors.Join(fmt.Errorf("settings were saved, but the setup script failed"), cleanupErr)
+			}
+			if cleanupErr != nil {
+				return cleanupErr
 			}
 
 			fmt.Println("Settings updated.")
@@ -308,6 +346,8 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().IntVar(&healthCheckTimeout, "health-check-timeout", 0, "health check timeout in seconds")
 	cmd.Flags().IntVar(&releaseRetention, "release-retention", 0, "number of releases to retain")
 	cmd.Flags().StringArrayVar(&execArgs, "exec-arg", nil, "argument to append to the executable in ExecStart (repeatable, replaces all existing args)")
+	cmd.Flags().StringVar(&deployHook, "deploy-hook", "", "release-relative executable to run before starting each deployment (empty removes it)")
+	cmd.Flags().StringArrayVar(&deployHookArgs, "deploy-hook-arg", nil, "literal argument for --deploy-hook (repeatable, replaces all arguments)")
 	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%); empty string removes the limit")
 	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%); empty string removes the limit")
 	cmd.Flags().StringVar(&systemdDropInPath, "systemd-dropin-path", "", "local path to a systemd drop-in file extending the app's unit; empty string removes the drop-in")
@@ -322,4 +362,35 @@ func displayValue(v string) string {
 		return "(unset)"
 	}
 	return v
+}
+
+func validateDeployHook(path string, args []string) error {
+	if path == "" {
+		if len(args) != 0 {
+			return fmt.Errorf("--deploy-hook-arg requires a non-empty --deploy-hook")
+		}
+		return nil
+	}
+	if err := systemd.ValidateReleaseCommand(path, args); err != nil {
+		return fmt.Errorf("invalid --deploy-hook: %w", err)
+	}
+	return nil
+}
+
+var configFields = []string{
+	"domain", "on-demand-tls-ask", "exec-path", "health-check-path", "health-check-timeout",
+	"release-retention", "exec-arg", "deploy-hook", "deploy-hook-arg", "memory-max", "cpu-quota",
+	"systemd-dropin-path", "setup-script-path",
+}
+
+// Use the same allowlist for the no-op check and the audit field names.
+func changedConfigFields(cmd *cobra.Command) []string {
+	var changed []string
+	for _, name := range configFields {
+		if cmd.Flags().Changed(name) {
+			changed = append(changed, name)
+		}
+	}
+	slices.Sort(changed)
+	return changed
 }

@@ -77,6 +77,13 @@ func newStatusCmd() *cobra.Command {
 				fmt.Println("Setup:      setup script changed — will run on next deploy")
 			}
 
+			if app.DeployHook != "" {
+				fmt.Printf("Deploy hook: configured (%s%s@.service)\n", appName, systemd.DeployHookSuffix)
+				if err := systemd.CheckDeployHookIdle(client, appName); err != nil {
+					fmt.Printf("             %v\n", err)
+				}
+			}
+
 			if app.ActiveSlot == "" {
 				fmt.Println("\nNo deployment yet.")
 				return nil

@@ -1,9 +1,9 @@
 # Verna roadmap
 
-**Next feature — deploy hook.** The active release pointer and scheduled
-jobs are in place. Readiness and watchdog settings and maintenance work
-can proceed independently. The sections below give the suggested implementation
-order. See the [README](README.md) for current usage.
+**Next feature — optional systemd readiness and watchdog.** The active
+release pointer, scheduled jobs and deploy hook are in place. Maintenance
+work can proceed independently. See the [README](README.md) for current
+usage.
 
 ## Release status
 
@@ -85,7 +85,7 @@ both units and clear persistent timestamps and failed-unit state.
   missing and stale link repair, invalid schedules, job execution across
   deploy, failed deploy and rollback, resource changes, and cleanup.
 
-### Verification
+##### Scheduled job verification
 
 The full SSH lifecycle passed on a disposable Ubuntu 24.04 VM with
 systemd 255 and Caddy 2.11.9. After further timer changes, the focused
@@ -95,30 +95,37 @@ and deletion failures during timer and on-demand TLS removal. A separate
 calendar test confirmed automatic execution and removal. Local tests passed with the race detector and
 live Caddy, and `go vet ./...` passed.
 
+#### 3. Deploy hook (complete)
+
+[`app config set --deploy-hook`](README.md#deploy-hook) replaces a
+release-relative executable and its literal arguments. Deploy checks the
+executable before slot reuse, verifies and installs
+`<app>-deploy-hook@.service`, then waits for the target slot's oneshot
+after setup and before starting the web service. Failure stops deployment
+before the traffic switch. Rollback skips the hook.
+
+- Hooks share the app user, sandbox, resource limits and target environment.
+  Deploy and rollback refuse to reuse a slot while a hook is still
+  running after a disconnect. See [recovery steps](README.md#deploy-hook).
+- With a hook configured, `exec_path` stores the web and hook paths together
+  so older clients cannot bypass the hook. Upgrade clients before enabling.
+
+##### Deploy hook verification
+
+The focused SSH lifecycle (`ServerInit` and `OnDemandTLS`) passed on
+Ubuntu 24.04 with systemd 255 and Caddy 2.11.9. It covered missing
+executables, pending setup, literal arguments, both slots, and preservation
+of traffic and TLS on failure. It also checked rollback and deletion
+during a running hook, rejected mixed configuration changes, cleanup
+retries and app deletion. A separate quiet oneshot ran across an SSH
+keepalive interval. Local race tests with live Caddy and `go vet ./...`
+passed.
+
 ## Planned work
 
 For new mutating commands, follow the existing state-locking, revision,
 and audit conventions. Keep secrets and raw executable arguments out of
 audit records. Document new commands and cover their failure paths.
-
-### 3. Deploy hook
-
-Run a release-local command for migrations or similar deployment work.
-The existing setup script provisions the host as root when its content
-changes. The hook runs as the app user on each deploy.
-
-- Store the executable and arguments in `verna.json` and expose them
-  through `app config`.
-- Generate `<app>-deploy-hook@.service` as a oneshot unit using
-  `slots/%i`, the target slot's environment, the app's sandbox and
-  resource limits, and journal logging.
-- Run the hook after preparing the target environment and units and
-  completing any pending setup script, before starting the target app.
-  Skip the hook during rollback.
-- Document idempotency and compatibility with both releases. Test success
-  and failure. A non-zero exit must leave the previous slot serving
-  traffic, with its Caddy route, TLS permission endpoint, `active_slot`,
-  and active link unchanged.
 
 ### 4. Optional systemd readiness and watchdog
 

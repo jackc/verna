@@ -95,6 +95,8 @@ type AppState struct {
 	OnDemandTLSAsk     string               `json:"on_demand_tls_ask,omitempty"`
 	Domains            []string             `json:"domains"`
 	ExecPath           string               `json:"exec_path"`
+	DeployHook         string               `json:"-"` // encoded alongside ExecPath when configured
+	DeployHookArgs     []string             `json:"deploy_hook_args,omitempty"`
 	HealthCheckPath    string               `json:"health_check_path"`
 	HealthCheckTimeout int                  `json:"health_check_timeout"`
 	ReleaseRetention   int                  `json:"release_retention"`
@@ -137,9 +139,26 @@ type scheduledSlot struct {
 	Name *string `json:"name"`
 }
 
+// Clients expecting a single path must fail before deploying without the
+// hook or silently dropping it during an unrelated state write.
+type releasePaths struct {
+	Web        string `json:"web"`
+	DeployHook string `json:"deploy_hook"`
+}
+
 func (a AppState) MarshalJSON() ([]byte, error) {
-	if a.OnDemandTLSAsk == "" && len(a.Timers) == 0 {
+	if a.DeployHook == "" && len(a.DeployHookArgs) != 0 {
+		return nil, fmt.Errorf("deploy hook arguments require an executable")
+	}
+	if a.OnDemandTLSAsk == "" && len(a.Timers) == 0 && a.DeployHook == "" {
 		return json.Marshal(appFields(a))
+	}
+	var paths any = a.ExecPath
+	if a.DeployHook != "" {
+		if a.ExecPath == "" {
+			return nil, fmt.Errorf("deploy hook requires a web executable")
+		}
+		paths = releasePaths{Web: a.ExecPath, DeployHook: a.DeployHook}
 	}
 	var domains any = a.Domains
 	if a.OnDemandTLSAsk != "" {
@@ -154,19 +173,38 @@ func (a AppState) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		appFields
+		ExecPath   any `json:"exec_path"`
 		Domains    any `json:"domains"`
 		ActiveSlot any `json:"active_slot"`
-	}{appFields(a), domains, slot})
+	}{appFields(a), paths, domains, slot})
 }
 
 func (a *AppState) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		appFields
+		ExecPath   json.RawMessage `json:"exec_path"`
 		Domains    json.RawMessage `json:"domains"`
 		ActiveSlot json.RawMessage `json:"active_slot"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+	if len(wire.ExecPath) > 0 && wire.ExecPath[0] == '{' {
+		var paths releasePaths
+		if err := json.Unmarshal(wire.ExecPath, &paths); err != nil {
+			return err
+		}
+		if paths.Web == "" || paths.DeployHook == "" {
+			return fmt.Errorf("exec_path object requires web and deploy_hook executables")
+		}
+		wire.appFields.ExecPath, wire.DeployHook = paths.Web, paths.DeployHook
+	} else if len(wire.ExecPath) > 0 {
+		if err := json.Unmarshal(wire.ExecPath, &wire.appFields.ExecPath); err != nil {
+			return fmt.Errorf("decoding exec path: %w", err)
+		}
+	}
+	if wire.DeployHook == "" && len(wire.DeployHookArgs) != 0 {
+		return fmt.Errorf("deploy hook arguments require an executable")
 	}
 	if len(wire.Domains) > 0 && wire.Domains[0] == '{' {
 		var names requiredDomains

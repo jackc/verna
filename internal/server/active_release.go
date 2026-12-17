@@ -76,10 +76,18 @@ mv -Tf -- "$tmp/active" active
 	return err
 }
 
-// CheckReleaseExecutables validates the web command and each scheduled
-// command before deploy repoints a slot. Pass paths as positional parameters
-// so spaces, quotes and shell metacharacters stay literal.
+// CheckReleaseExecutables validates all commands before deploy repoints a slot.
 func CheckReleaseExecutables(remote stateRemote, dir string, app *AppState) error {
+	return checkExecutables(remote, dir, app, app.DeployHook)
+}
+
+// Rollback never runs the hook. The older release need not contain it.
+func CheckRollbackExecutables(remote stateRemote, dir string, app *AppState) error {
+	return checkExecutables(remote, dir, app, "")
+}
+
+// Pass paths as positional parameters so shell metacharacters stay literal.
+func checkExecutables(remote stateRemote, dir string, app *AppState, hook string) error {
 	const script = `set -eu
 cd "$1"
 shift
@@ -92,6 +100,9 @@ while [ "$#" -gt 0 ]; do
 done
 `
 	command := "sh -s -- " + stateShellQuote(dir) + " app " + stateShellQuote(app.ExecPath)
+	if hook != "" {
+		command += " 'deploy hook' " + stateShellQuote(hook)
+	}
 	for _, name := range slices.Sorted(maps.Keys(app.Timers)) {
 		command += " " + stateShellQuote("timer "+name) + " " + stateShellQuote(app.Timers[name].ExecPath)
 	}

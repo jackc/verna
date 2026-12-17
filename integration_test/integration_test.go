@@ -50,6 +50,7 @@ const (
 	testAppName  = "verna-itest"
 	testDomain   = "verna-itest.example.com"
 	vernaRootDir = "/var/lib/verna"
+	hookBase     = testAppName + "-deploy-hook"
 	jobBase      = "verna-" + testAppName + ".record"
 	activeLink   = vernaRootDir + "/apps/" + testAppName + "/slots/active"
 )
@@ -126,9 +127,24 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 
+		const hook = `#!/bin/sh
+set -eu
+test "$#" = 2
+test -z "$2"
+test -f ../../shared/setup-ready
+if test -f ../../shared/hold-hook; then exec sleep 180; fi
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$(id -un)" "$VERNA_APP" "$VERNA_SLOT" "$PORT" "$FOO" "$(pwd -P)" "$1" >> ../../shared/hooks
+echo 'ran deployment migration'
+test ! -e ../../shared/fail-hook
+`
+		if err := os.WriteFile(filepath.Join(testAppBinDir, "migrate"), []byte(hook), 0755); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
 		// Create tarball.
 		testAppTarball = filepath.Join(tmpDir, "testapp.tar.gz")
-		cmd := exec.Command("tar", "-czf", testAppTarball, "-C", testAppBinDir, "testapp")
+		cmd := exec.Command("tar", "-czf", testAppTarball, "-C", testAppBinDir, "testapp", "migrate")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to create tarball: %v\n%s\n", err, out)
 			os.Exit(1)
@@ -309,6 +325,8 @@ func cleanupServer() {
 	defer client.Close()
 
 	// Stop and disable test app systemd units.
+	client.Run("systemctl stop " + hookBase + "@blue.service " + hookBase + "@green.service")
+	client.Run("rm -f /etc/systemd/system/" + hookBase + "@.service")
 	client.Run("systemctl disable --now " + jobBase + ".timer")
 	client.Run("systemctl stop " + jobBase + ".service")
 	client.Run("rm -f /etc/systemd/system/" + jobBase + ".timer /etc/systemd/system/" + jobBase + ".service /var/lib/systemd/timers/stamp-" + jobBase + ".timer")
@@ -1582,6 +1600,16 @@ func testOnDemandTLS(t *testing.T) {
 	if got := app("status"); !strings.Contains(got, "pending first deployment") || strings.Contains(got, "Active link:") {
 		t.Fatal(got)
 	}
+	const dir = vernaRootDir + "/apps/" + testAppName
+	const unit = "/etc/systemd/system/" + hookBase + "@.service"
+	app("config", "set", "--deploy-hook", "missing hook")
+	_, missing := runVernaFail(t, "app", "--app", testAppName, "deploy",
+		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	if !strings.Contains(missing, "deploy hook executable missing hook") {
+		t.Fatal(missing)
+	}
+	runOnServer(t, "test ! -L "+dir+"/slots/blue")
+	app("config", "set", "--deploy-hook", "")
 	// A healthy process alone must not publish the first release.
 	_, probeErr := runVernaFail(t, "app", "--app", testAppName, "deploy",
 		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
@@ -1602,12 +1630,117 @@ func testOnDemandTLS(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+	// Fail setup once so the first hook must wait for deploy to retry it.
+	setup := filepath.Join(tmpDir, "prepare-hook.sh")
+	const scriptBody = `#!/bin/sh
+set -eu
+cd "$VERNA_APP_DIR/shared"
+if [ ! -f first-attempt ]; then touch first-attempt; exit 1; fi
+touch setup-ready
+`
+	if err := os.WriteFile(setup, []byte(scriptBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app("env", "set", "FOO=hook-env")
+	const literal = `--arg=$PORT %i "a,b"; $(false)`
+	_, setupErr := runVernaFail(t, "app", "--app", testAppName, "config", "set",
+		"--setup-script-path", setup, "--deploy-hook", "migrate", "--deploy-hook-arg", literal, "--deploy-hook-arg=")
+	if !strings.Contains(setupErr, "setup script failed") {
+		t.Fatal(setupErr)
+	}
+	encoded, _ := json.Marshal([]string{literal, ""})
+	if got := app("config", "get", "deploy-hook-args"); strings.TrimSpace(got) != string(encoded) {
+		t.Fatal(got)
+	}
+	if got := app("config", "list"); !strings.Contains(got, "migrate") || !strings.Contains(got, string(encoded)) {
+		t.Fatal(got)
+	}
+	runOnServer(t, "test ! -e "+dir+"/shared/hooks")
+	var records string
+	checkHook := func(slot string, port string) {
+		t.Helper()
+		release := strings.TrimSpace(runOnServer(t, "readlink -f "+dir+"/slots/"+slot))
+		records += strings.Join([]string{testAppName, testAppName, slot, port, "hook-env", release, literal}, "|") + "\n"
+		if got := runOnServer(t, "cat "+dir+"/shared/hooks"); got != records {
+			t.Fatalf("hook wrote %q, want %q", got, records)
+		}
+	}
 	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
 	verify(0)
+	checkHook("blue", ports[0][1])
 	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
 	verify(1)
+	checkHook("green", ports[1][1])
+
+	// A failed hook must leave the previous service, route, TLS permission
+	// endpoint, committed state and published link untouched.
+	const snapshot = "sha256sum " + vernaRootDir + "/verna.json && stat -c %i " + activeLink +
+		" && systemctl show -p InvocationID " + testAppName + "@green.service && curl -sf " + endpoint +
+		" && curl -sf http://localhost:2019/id/verna_" + testAppName
+	// Simulate an interrupted earlier deployment leaving the target enabled.
+	runOnServer(t, "systemctl enable "+testAppName+"@blue.service && touch "+dir+"/shared/fail-hook")
+	live := runOnServer(t, snapshot)
+	out, failure := runVernaFail(t, "app", "--app", testAppName, "deploy",
+		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	if !strings.Contains(failure, "journalctl -u "+hookBase+"@blue.service") || strings.Contains(out, "Starting "+testAppName+"@blue") {
+		t.Fatalf("unexpected failed deploy: %s %s", out, failure)
+	}
+	checkHook("blue", ports[0][1])
+	verify(1)
+	if got := runOnServer(t, snapshot); got != live {
+		t.Fatalf("hook failure changed live deployment: %q => %q", live, got)
+	}
+	runOnServer(t, "systemctl is-active --quiet "+testAppName+"@green.service && systemctl is-enabled --quiet "+testAppName+"@green.service && curl -sf http://127.0.0.1:"+ports[1][1]+"/health")
+	runOnServer(t, "! systemctl is-active --quiet "+testAppName+"@blue.service && ! systemctl is-enabled --quiet "+testAppName+"@blue.service")
+
+	// A rejected mixed change must preserve the installed hook and failure
+	// details, even after checking that the hook is idle.
+	badDropIn := filepath.Join(tmpDir, "hook-invalid.conf")
+	if err := os.WriteFile(badDropIn, []byte("[Service]\nInvalidDirective=yes\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, rejected := runVernaFail(t, "app", "--app", testAppName, "config", "set",
+		"--deploy-hook", "", "--systemd-dropin-path", badDropIn)
+	if !strings.Contains(rejected, "systemd-analyze verify") {
+		t.Fatal(rejected)
+	}
+	runOnServer(t, "test -f "+unit+" && systemctl is-failed --quiet "+hookBase+"@blue.service")
+
+	// Simulate losing the deploying SSH session during a long migration.
+	// Rollback must not repoint the slot until the hook exits.
+	const busy = hookBase + "@blue.service"
+	const target = dir + "/slots/blue"
+	beforeRollback := runOnServer(t, "readlink "+target+" && touch "+dir+"/shared/hold-hook && systemctl start --no-block "+busy)
+	runOnServer(t, `test "$(systemctl show -p ActiveState --value `+busy+`)" = activating`)
+	if got := app("status"); !strings.Contains(got, busy+" is activating") {
+		t.Fatal(got)
+	}
+	for _, args := range [][]string{{"rollback"}, {"config", "set", "--deploy-hook", ""}, {"delete", "--yes"}} {
+		_, blocked := runVernaFail(t, append([]string{"app", "--app", testAppName}, args...)...)
+		if !strings.Contains(blocked, "deploy hook still running") {
+			t.Fatalf("%v: %s", args, blocked)
+		}
+	}
+	if runOnServer(t, "readlink "+target) != beforeRollback || runOnServer(t, snapshot) != live {
+		t.Fatal("slot or traffic changed during a running hook")
+	}
+	runOnServer(t, "systemctl stop "+busy+" && rm "+dir+"/shared/hold-hook")
 	app("rollback")
 	verify(0)
+	if got := runOnServer(t, "cat "+dir+"/shared/hooks"); got != records {
+		t.Fatal("rollback ran the hook")
+	}
+	runOnServer(t, "cp "+unit+" "+unit+".saved")
+	app("config", "set", "--deploy-hook", "")
+	runOnServer(t, "test ! -e "+unit+" && ! systemctl is-failed --quiet "+hookBase+"@blue.service")
+	// Repeating a clear retires a generated unit left behind by a disconnect
+	// after saving the configuration.
+	runOnServer(t, "mv "+unit+".saved "+unit)
+	app("config", "set", "--deploy-hook", "")
+	runOnServer(t, "test ! -e "+unit)
+	if got := app("config", "get", "deploy-hook"); strings.TrimSpace(got) != "" {
+		t.Fatal(got)
+	}
 	// The default handler returns 200 for every name. A missing endpoint
 	// and a refused platform domain must both leave the original setup intact.
 	runVernaFail(t, "app", "--app", testAppName, "config", "set", "--on-demand-tls-ask", "/missing")
@@ -1672,6 +1805,15 @@ systemctl show -p InvocationID --value %[2]s@blue.service`, vernaRootDir, testAp
 	runOnServer(t, "systemctl is-active --quiet "+jobBase+".timer && systemctl is-enabled --quiet "+jobBase+".timer")
 	runOnServer(t, "curl -sf -X DELETE http://localhost:2019/id/admin_test_route")
 	verify(0)
+	// Leave a failed instance for deletion to clean up alongside the timer.
+	app("config", "set", "--deploy-hook", "migrate", "--deploy-hook-arg", literal, "--deploy-hook-arg=")
+	_, failure = runVernaFail(t, "app", "--app", testAppName, "deploy",
+		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	if !strings.Contains(failure, "deploy hook failed") {
+		t.Fatal(failure)
+	}
+	runOnServer(t, "test -f "+unit+" && systemctl is-failed --quiet "+hookBase+"@green.service")
 	app("delete", "--yes")
+	runOnServer(t, "test ! -e "+unit+" && ! systemctl is-failed --quiet "+hookBase+"@green.service")
 	noTLS()
 }

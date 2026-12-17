@@ -12,20 +12,21 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 
 ### Deploy sequence
 
-1. Determine the inactive slot and repair `slots/active` for apps with scheduled jobs
+1. Determine the inactive slot and repair `slots/active` for apps with scheduled jobs or a deploy hook
 2. Upload the tarball artifact
 3. Unpack into an immutable release directory
-4. Check that the app and all scheduled job executables exist and can be executed
-5. Update the slot's symlink to the new release
-6. Update the app's systemd unit if this verna version generates it differently (e.g. after a verna upgrade)
+4. Check the web, deploy hook and scheduled job executables
+5. Point the target slot at the release and write its runtime environment and Caddy template
+6. Reconcile the systemd units
 7. Run the app's setup script if its content changed since its last successful run
-8. Restart the slot's systemd unit
-9. Health check the new instance
-10. Switch Caddy's upstream to the new slot
-11. Atomically persist the new active-slot state
-12. Atomically point `slots/active` at the new slot
-13. Stop the old slot
-14. Prune old releases beyond retention limit
+8. Run the [deploy hook](#deploy-hook) if configured and wait for it to succeed
+9. Restart the target slot's systemd unit
+10. Health check the new instance
+11. Switch Caddy's upstream to the new slot
+12. Atomically persist the new active-slot state
+13. Atomically point `slots/active` at the new slot
+14. Stop the old slot
+15. Prune old releases beyond the retention limit
 
 If the health check fails, the old slot stays live — nothing changes. If the state write after a traffic switch fails, Verna restores the old route and stops the new target rather than reporting a successful deploy with stale state. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
 
@@ -573,6 +574,74 @@ The script is read locally and stored in `verna.json`. Setting it runs it immedi
 
 The script must be **idempotent** — it re-runs on every content change and on `setup run`. For pinned tool installs, version-keyed paths work well (e.g. install to `$VERNA_APP_DIR/deps/<tool>-<version>/` and point an `app env set` variable at it): since each slot's environment file is written at deploy time, the previous slot keeps its old value across deploy and rollback. Two caveats: rollback does *not* re-run earlier script versions, and `app delete` does not undo provisioning (installed packages and files outside the app directory persist).
 
+#### Deploy hook
+
+Use a deploy hook for work that needs the incoming release, such as a
+database migration. Package the executable in the tarball with execute
+permission. For example, to run `bin/myapp migrate --apply` on every deploy
+with `VERNA_APP` and `VERNA_SSH_HOST` set, use
+
+```sh
+verna app config set --deploy-hook bin/myapp \
+  --deploy-hook-arg migrate --deploy-hook-arg=--apply
+verna app config get deploy-hook
+verna app config get deploy-hook-args
+verna app deploy myapp.tar.gz
+```
+
+Each `--deploy-hook` replaces the whole command. Omit the arguments to
+clear them, or use `verna app config set --deploy-hook ""` to remove the
+hook and its unit. Changing just the hook does not restart the app.
+The path is relative to the release. Each `--deploy-hook-arg` passes one
+literal argument, including spaces, empty strings, dollar signs and percent
+signs. `config list` and `config get deploy-hook-args` show arguments as a
+JSON array. Keep secrets in the app environment. The command is visible in
+configuration, systemd and the process list. Audit records use a count and
+SHA-256 fingerprint.
+
+Deploy checks the executable before reusing the inactive slot. Verna
+installs a oneshot unit, finishes any pending root setup script, then runs
+the hook as the app user **before starting the target app**. Its working
+directory is the incoming release. It gets the target's `runtime.env`,
+`PORT`, `VERNA_APP` and `VERNA_SLOT`, plus the app's built-in sandbox and
+resource limits. The web unit's custom drop-in applies only to the web
+service. `verna app status` shows the configured unit and reports any hook
+still running.
+
+A nonzero exit aborts deployment. The previous app continues serving with
+its Caddy route, TLS permission endpoint, committed slot and active link.
+On a first deploy the link remains absent. When clearing the hook, Verna
+saves the configuration before removing the old unit. If cleanup fails,
+repeat `verna app config set --deploy-hook ""` after fixing the error.
+
+**Recovering a stuck hook.** Verna sends SSH keepalives every 30 seconds,
+but systemd can keep running the hook after a disconnect. There is no
+automatic time limit. While a hook runs, Verna blocks deploy, rollback,
+hook replacement or removal, and app deletion. Inspect the named instance
+on the server. For example, for the blue slot of `myapp`, run
+
+```sh
+systemctl status myapp-deploy-hook@blue.service
+journalctl -u myapp-deploy-hook@blue.service
+```
+
+If the migration is stuck and safe to interrupt, run
+`systemctl stop myapp-deploy-hook@blue.service` on the server. Check for
+partial changes before retrying the deploy or rolling back.
+
+**Make hooks idempotent and compatible with both releases.** Every deploy
+attempt that reaches this step runs the hook, even if a previous attempt
+completed it and later failed a health check. Rollback skips the hook.
+Neither failure nor rollback undoes database changes. For example, add a
+new column first and drop the old one only after all releases that need
+it have aged out of the rollback window.
+
+**Upgrade all clients that access the server before configuring a hook.**
+With a hook, `exec_path` in `verna.json` contains both `web` and
+`deploy_hook` paths. Older clients reject this state, which prevents them
+from skipping a migration or discarding the setting. Removing the hook
+restores the original string form.
+
 ### Manage environment variables
 
 ```sh
@@ -773,7 +842,7 @@ release. The link appears on the first successful deploy. It points to
 The app's `active_slot` in `verna.json` is authoritative. Deploy and rollback
 replace the link atomically after Caddy and the state file both update
 successfully. If a health check, TLS probe, Caddy update, or state write
-fails, the new release is never published. For apps with jobs, deploy
+fails, the new release is never published. For apps with jobs or a deploy hook, deploy
 first repairs a stale link from committed state before reusing the inactive
 slot. If that repair fails, deploy stops. Rollback also restores the target
 slot's recorded release if a failed deploy left a different build there.
@@ -844,7 +913,7 @@ issuer and loopback listeners, run
 
 ### Integration tests
 
-Integration tests connect to a real server over SSH and exercise the full verna workflow: server init, Caddy install, app lifecycle, scheduled jobs across deploy and rollback, and cleanup. The test server must be a **fresh Ubuntu 24.04** machine — the tests install Caddy, create systemd units, and manage system users.
+Integration tests connect to a real server over SSH and exercise the full verna workflow: server init, Caddy install, app lifecycle, deploy hook success and failure, scheduled jobs across deploy and rollback, and cleanup. The test server must be a **fresh Ubuntu 24.04** machine — the tests install Caddy, create systemd units, and manage system users.
 
 #### Test server setup
 

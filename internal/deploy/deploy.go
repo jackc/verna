@@ -56,11 +56,19 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	slotLink := fmt.Sprintf("%s/slots/%s", appDir, targetSlot)
 	unitName := fmt.Sprintf("%s@%s.service", cfg.AppName, targetSlot)
 
+	if app.DeployHook != "" {
+		if err := systemd.ValidateReleaseCommand(app.DeployHook, app.DeployHookArgs); err != nil {
+			return nil, fmt.Errorf("invalid deploy hook: %w", err)
+		}
+		if err := systemd.CheckDeployHookIdle(cfg.Client, cfg.AppName); err != nil {
+			return nil, err
+		}
+	}
 	// A failed publication may have left active pointing at the slot we
 	// are about to reuse. Repair it before touching either slot or release.
-	if len(app.Timers) > 0 {
+	if len(app.Timers) > 0 || app.DeployHook != "" {
 		if err := cfg.StateLock.EnsureActiveReleaseLink(cfg.RootDir, cfg.AppName, app); err != nil {
-			return nil, fmt.Errorf("protecting scheduled jobs before deploy: %w", err)
+			return nil, fmt.Errorf("protecting active release before deploy: %w", err)
 		}
 	}
 
@@ -86,6 +94,15 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	// Step 5: Set ownership.
 	if _, err := cfg.Client.Run(fmt.Sprintf("chown -R %s:%s %s", app.User, app.Group, releaseDir)); err != nil {
 		return nil, fmt.Errorf("setting release ownership: %w", err)
+	}
+
+	// A failed or interrupted earlier deploy can leave the inactive web
+	// instance enabled or restarting. Neither a restart nor a reboot may
+	// start the new release before its hook succeeds.
+	if app.DeployHook != "" {
+		if _, err := cfg.Client.Run("systemctl disable --now " + unitName); err != nil {
+			return nil, fmt.Errorf("disabling %s before deploy hook: %w", unitName, err)
+		}
 	}
 
 	// Step 6: Update slot symlink.
@@ -131,6 +148,12 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("updating scheduled jobs: %w", err)
 	}
 
+	if app.DeployHook != "" {
+		if err := systemd.InstallDeployHook(cfg.Client, unitCfg, app.DeployHook, app.DeployHookArgs); err != nil {
+			return nil, fmt.Errorf("installing deploy hook: %w", err)
+		}
+	}
+
 	// Step 10: Run the app setup script if its content changed since the last
 	// successful run (or an earlier run failed and was never stamped). Runs as
 	// root on the host, before the target slot's restart, so a failing script
@@ -149,7 +172,16 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 11: Enable and restart systemd unit.
+	// Step 11: Each deploy must complete its own hook before the target
+	// is enabled, started or published. Rollback never enters this path.
+	if app.DeployHook != "" {
+		fmt.Printf("  Running deploy hook for %s...\n", targetSlot)
+		if err := systemd.RunDeployHook(cfg.Client, cfg.AppName, targetSlot); err != nil {
+			return nil, err
+		}
+	}
+
+	// Step 12: Enable and restart systemd unit.
 	fmt.Printf("  Starting %s...\n", unitName)
 	if _, err := cfg.Client.Run(fmt.Sprintf("systemctl enable %s", unitName)); err != nil {
 		return nil, fmt.Errorf("enabling %s: %w", unitName, err)
@@ -158,7 +190,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("restarting %s: %w", unitName, err)
 	}
 
-	// Step 12: Health check.
+	// Step 13: Health check.
 	healthTimeout := time.Duration(app.HealthCheckTimeout) * time.Second
 	fmt.Printf("  Waiting for health check (http://127.0.0.1:%d%s)...\n", targetPort, app.HealthCheckPath)
 	if err := health.WaitForHealthy(cfg.Client, targetPort, app.HealthCheckPath, healthTimeout); err != nil {
@@ -168,7 +200,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	fmt.Println("  Health check passed")
 
-	// Step 13: Switch the Caddy route and durably record the new traffic
+	// Step 14: Switch the Caddy route and durably record the new traffic
 	// state. The old slot remains running until both operations succeed.
 	fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, targetPort)
 	routeCfg := caddy.RouteConfig{
@@ -212,12 +244,12 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, err
 	}
 
-	// Step 14: Publish the new slot only after traffic and state are committed.
+	// Step 15: Publish the new slot only after traffic and state are committed.
 	if err := cfg.StateLock.EnsureActiveReleaseLink(cfg.RootDir, cfg.AppName, app); err != nil {
 		fmt.Fprintf(os.Stderr, "  Warning: traffic switched to %s, but updating slots/active failed: %v\n", targetSlot, err)
 	}
 
-	// Step 15: Stop and disable old slot (skip on first deploy).
+	// Step 16: Stop and disable old slot (skip on first deploy).
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
@@ -229,7 +261,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 16: Prune old releases.
+	// Step 17: Prune old releases.
 	pruned, err := pruneReleases(cfg.Client, cfg.RootDir, cfg.AppName, app)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  Warning: prune failed: %v\n", err)

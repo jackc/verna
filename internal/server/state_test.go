@@ -606,3 +606,42 @@ func TestInvalidScheduledSlot(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployHookStateCompatibility(t *testing.T) {
+	for _, combined := range []bool{false, true} {
+		app := AppState{ExecPath: "bin/web", DeployHook: "bin/tool", DeployHookArgs: []string{"migrate", "", "$PORT %i"}}
+		if combined {
+			app.ActiveSlot = "green"
+			app.Timers = map[string]Timer{"sync": {ExecPath: "bin/sync", OnCalendar: "daily"}}
+			app.Domains, app.OnDemandTLSAsk = []string{"example.com"}, "/ask"
+		}
+		data, err := json.Marshal(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got AppState
+		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, app) {
+			t.Fatalf("round trip %s: %#v, %v", data, got, err)
+		}
+		var legacy struct {
+			ExecPath string `json:"exec_path"`
+		}
+		if err := json.Unmarshal(data, &legacy); err == nil {
+			t.Fatal("legacy client could deploy without running the hook")
+		}
+		app.DeployHook, app.DeployHookArgs = "", nil
+		data, err = json.Marshal(app)
+		if err != nil || strings.Contains(string(data), "deploy_hook") || json.Unmarshal(data, &legacy) != nil || legacy.ExecPath != app.ExecPath {
+			t.Fatalf("clearing hook did not restore legacy path: %s, %v", data, err)
+		}
+	}
+	for _, data := range []string{
+		`{"exec_path":{"web":"app"}}`,
+		`{"exec_path":{"deploy_hook":"migrate"}}`,
+		`{"exec_path":"app","deploy_hook_args":["migrate"]}`,
+	} {
+		if err := json.Unmarshal([]byte(data), &AppState{}); err == nil {
+			t.Fatalf("accepted incomplete command: %s", data)
+		}
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 	"text/template"
@@ -13,29 +12,19 @@ import (
 	"github.com/jackc/verna/internal/server"
 )
 
-var timerNamePattern = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
-
 // TimerBase separates the two names with a character neither can contain.
 // Validate even names read from state before using them in remote commands.
 func TimerBase(app, name string) (string, error) {
 	base := "verna-" + app + "." + name
-	if !timerNamePattern.MatchString(app) || !timerNamePattern.MatchString(name) || len("stamp-"+base+".timer") > 255 {
+	if !unitNamePart.MatchString(app) || !unitNamePart.MatchString(name) || len("stamp-"+base+".timer") > 255 {
 		return "", fmt.Errorf("invalid app or timer name (use lowercase letters, digits and hyphens, start with a letter and end with a letter or digit)")
 	}
 	return base, nil
 }
 
 func ValidateTimer(job server.Timer) error {
-	if err := ValidateExecPath(job.ExecPath); err != nil {
+	if err := ValidateReleaseCommand(job.ExecPath, job.ExecArgs); err != nil {
 		return err
-	}
-	if !utf8.ValidString(job.ExecPath) || strings.HasSuffix(job.ExecPath, "/") || job.ExecPath == "." || strings.HasSuffix(job.ExecPath, "/.") {
-		return fmt.Errorf("expected a relative executable file path")
-	}
-	for _, arg := range job.ExecArgs {
-		if !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
-			return fmt.Errorf("timer arguments must be UTF-8 without NUL bytes")
-		}
 	}
 	// The target systemd version validates calendar and timespan syntax.
 	// Reject continuations, specifier expansion and line breaks here.
@@ -131,7 +120,7 @@ func InstallTimer(client unitRemote, cfg UnitConfig, name string, job server.Tim
 	if err := verifyUnits(client, base+".timer", "", units); err != nil {
 		return err
 	}
-	if err := installTimerFiles(client, units, save); err != nil {
+	if err := installUnitFiles(client, units, save); err != nil {
 		return err
 	}
 	// enable --now alone doesn't reschedule an already active timer.
@@ -192,36 +181,7 @@ func RefreshJobServices(client unitRemote, cfg UnitConfig, timers map[string]ser
 	if err := verifyUnits(client, cfg.AppName+" jobs", "", services); err != nil {
 		return err
 	}
-	return installTimerFiles(client, services, nil)
-}
-
-// Stage all uploads before saving. On verification, upload or revision
-// failure both the previous state and the installed pair remain intact.
-func installTimerFiles(client unitRemote, units map[string]string, save func() error) error {
-	const target = "/etc/systemd/system/"
-	out, err := client.Run("mktemp -d " + target + ".verna-XXXXXX")
-	if err != nil {
-		return err
-	}
-	dir := strings.TrimSpace(out)
-	defer client.Run(fmt.Sprintf("rm -rf %q", dir))
-	for name, content := range units {
-		if err := client.Upload(strings.NewReader(content), dir+"/"+name); err != nil {
-			return fmt.Errorf("staging %s: %w", name, err)
-		}
-	}
-	if save != nil {
-		if err := save(); err != nil {
-			return err
-		}
-	}
-	if _, err := client.Run(fmt.Sprintf("mv -f -- %q/* %s && systemctl daemon-reload", dir, target)); err != nil {
-		if save != nil {
-			return fmt.Errorf("timer saved but installation failed, retry timer set: %w", err)
-		}
-		return fmt.Errorf("installing systemd units: %w", err)
-	}
-	return nil
+	return installUnitFiles(client, services, nil)
 }
 
 // RunTimer distinguishes an interrupted installation from a job failure.

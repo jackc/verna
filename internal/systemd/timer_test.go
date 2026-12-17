@@ -107,10 +107,11 @@ func TestJobLauncherChecksSlotAndPassesLiteralArgs(t *testing.T) {
 }
 
 type timerRemote struct {
-	commands           []string
-	files              map[string]string
-	fail, diagnostic   string
-	digests, loadState string
+	commands                      []string
+	files                         map[string]string
+	fail, diagnostic              string
+	digests, loadState, hookState string
+	unitHeader                    string
 }
 
 func (r *timerRemote) Run(cmd string) (string, error) {
@@ -118,6 +119,10 @@ func (r *timerRemote) Run(cmd string) (string, error) {
 	switch {
 	case r.fail != "" && strings.Contains(cmd, r.fail):
 		return "", errors.New("remote error")
+	case strings.Contains(cmd, "systemctl show -p ActiveState"):
+		return r.hookState, nil
+	case strings.Contains(cmd, "head -n 1 /etc/systemd/system/"):
+		return r.unitHeader, nil
 	case strings.Contains(cmd, "sha256sum"):
 		return r.digests, nil
 	case strings.HasPrefix(cmd, "systemctl show -p LoadState"):

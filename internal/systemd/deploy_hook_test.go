@@ -1,0 +1,138 @@
+package systemd
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestDeployHookUnit(t *testing.T) {
+	cfg := UnitConfig{
+		RootDir: "/var/lib/verna", AppName: "demo", User: "appuser", Group: "appgroup",
+		ExecPath: "bin/web", ExecArgs: []string{"serve"}, MemoryMax: "512M", CPUQuota: "150%",
+	}
+	unit, err := renderDeployHook(cfg, "bin/migrate %i", []string{"", "a b", `$PORT %i"\`, "\nUser=root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Type=oneshot", "User=appuser", "Group=appgroup",
+		"WorkingDirectory=/var/lib/verna/apps/demo/slots/%i",
+		"EnvironmentFile=/var/lib/verna/apps/demo/slots/%i/.verna/env/runtime.env",
+		"Environment=VERNA_APP=demo", "Environment=VERNA_SLOT=%i",
+		`ExecStart=:"/var/lib/verna/apps/demo/slots/%i/bin/migrate %%i" "" "a b" "$PORT %%i\"\\" "\nUser=root"`,
+		"StandardOutput=journal", "StandardError=journal", "SyslogIdentifier=demo-deploy-hook-%i",
+		"MemoryMax=512M", "CPUQuota=150%",
+	} {
+		if !strings.Contains(unit, "\n"+want+"\n") {
+			t.Errorf("missing %q in unit:\n%s", want, unit)
+		}
+	}
+	web, err := GenerateTemplateUnit(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, policy, _ := strings.Cut(web, "# Resources")
+	policy, _, _ = strings.Cut(policy, "[Install]")
+	if !strings.Contains(unit, strings.TrimSpace(policy)) {
+		t.Fatal("deploy hook must use the app policy")
+	}
+	for _, unwanted := range []string{"Restart=", "RemainAfterExit=", "Condition", "[Install]", "slots/active", "bin/web", "\nUser=root"} {
+		if strings.Contains(unit, unwanted) {
+			t.Errorf("unexpected %q in unit", unwanted)
+		}
+	}
+}
+
+func TestDeployHookInstallation(t *testing.T) {
+	cfg := UnitConfig{AppName: "demo", RootDir: "/var/lib/verna", User: "demo", Group: "demo"}
+	for _, failure := range []string{"systemd-analyze", "upload", "daemon-reload", ""} {
+		r := &timerRemote{files: make(map[string]string), fail: failure}
+		err := InstallDeployHook(r, cfg, "bin/migrate", []string{"private"})
+		if (err != nil) != (failure != "") {
+			t.Fatalf("failure %q: %v", failure, err)
+		}
+		log := strings.Join(r.commands, "\n")
+		if strings.Contains(log, "private") || strings.Contains(log, "systemctl start") || strings.Contains(log, "systemctl enable") {
+			t.Fatal(log)
+		}
+		staged := failure != "systemd-analyze" && failure != "upload"
+		if strings.Contains(log, "mv -f") != staged || !strings.Contains(r.files["/tmp/check/demo-deploy-hook@verify.service"], "ExecStart=-:") {
+			t.Fatal(log)
+		}
+		if staged && !strings.Contains(r.files["/etc/systemd/system/.stage/demo-deploy-hook@.service"], "ExecStart=:") {
+			t.Fatal("installed the verification copy")
+		}
+	}
+}
+
+func TestRunDeployHook(t *testing.T) {
+	for _, slot := range []string{"blue", "green"} {
+		r := &timerRemote{}
+		unit := "demo-deploy-hook@" + slot + ".service"
+		for _, fail := range []string{"systemctl start", "", ""} {
+			r.fail = fail
+			err := RunDeployHook(r, "demo", slot)
+			if (err != nil) != (fail != "") || err != nil && !strings.Contains(err.Error(), "journalctl -u "+unit) {
+				t.Fatalf("failure %q: %v", fail, err)
+			}
+		}
+		if len(r.commands) != 3 {
+			t.Fatal(r.commands)
+		}
+		for _, cmd := range r.commands {
+			if cmd != "systemctl start "+unit {
+				t.Fatal(cmd)
+			}
+		}
+	}
+	r := &timerRemote{}
+	if RunDeployHook(r, "app", "active") == nil || RunDeployHook(r, "bad/app", "blue") == nil || len(r.commands) > 0 {
+		t.Fatal("accepted invalid name or slot")
+	}
+}
+
+func TestRemoveDeployHook(t *testing.T) {
+	r := &timerRemote{hookState: "demo-deploy-hook@green.service is activating\n"}
+	if err := RemoveDeployHook(r, "demo"); err == nil || !strings.Contains(err.Error(), "activating") || len(r.commands) != 1 {
+		t.Fatalf("did not protect running hook: %v, %v", err, r.commands)
+	}
+	r.hookState = ""
+	r.fail = "daemon-reload"
+	if err := RemoveDeployHook(r, "demo"); err == nil {
+		t.Fatal("ignored failed removal")
+	}
+	r.fail = ""
+	if err := RemoveDeployHook(r, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	last := r.commands[len(r.commands)-1]
+	for _, want := range []string{"demo-deploy-hook@blue.service", "demo-deploy-hook@green.service", "systemctl reset-failed", "rm -f -- /etc/systemd/system/demo-deploy-hook@.service", "systemctl daemon-reload"} {
+		if !strings.Contains(last, want) {
+			t.Fatal(last)
+		}
+	}
+}
+
+func TestDeployHookCleanupOwnership(t *testing.T) {
+	unit, err := renderDeployHook(UnitConfig{AppName: "demo"}, "migrate", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, _, _ := strings.Cut(unit, "\n")
+	for _, tc := range []struct {
+		header string
+		want   bool
+	}{
+		{header + "\n", true},
+		{"[Unit]\n", false},
+		{"", false},
+	} {
+		r := &timerRemote{unitHeader: tc.header}
+		if got, err := DeployHookInstalled(r, "demo"); err != nil || got != tc.want {
+			t.Fatalf("header %q: got %v, %v", tc.header, got, err)
+		}
+		if len(r.commands) != 1 || !strings.Contains(r.commands[0], "demo-deploy-hook@.service") {
+			t.Fatal(r.commands)
+		}
+	}
+}

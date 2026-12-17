@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -110,11 +111,38 @@ func Connect(cfg ConnectConfig) (*Client, error) {
 		return nil, fmt.Errorf("connecting to %s: %w", addr, err)
 	}
 
+	return newClient(client), nil
+}
+
+const keepAliveInterval = 30 * time.Second
+
+// Keep one loop per transport, including when a quiet systemctl start
+// shares its connection with the state lock and the audit writer.
+func newClient(client *ssh.Client) *Client {
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(keepAliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				// Even a negative reply means the connection is alive.
+				if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
 	return &Client{shared: &sharedClient{
 		client: client,
 		refs:   1,
-		close:  client.Close,
-	}}, nil
+		close: func() error {
+			close(stop)
+			return client.Close()
+		},
+	}}
 }
 
 // Retain returns another independently closable lease on the same underlying

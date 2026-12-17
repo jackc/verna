@@ -350,18 +350,7 @@ func requestedAuditDetails(cmd *cobra.Command, args []string, action string) map
 			details["exec_args"] = sliceFingerprint(values)
 		}
 	case "app.config.set":
-		var changed []string
-		for _, name := range []string{
-			"domain", "on-demand-tls-ask", "exec-path", "health-check-path", "health-check-timeout",
-			"release-retention", "exec-arg", "memory-max", "cpu-quota",
-			"systemd-dropin-path", "setup-script-path",
-		} {
-			if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
-				changed = append(changed, name)
-			}
-		}
-		sort.Strings(changed)
-		details["changed_fields"] = changed
+		details["changed_fields"] = changedConfigFields(cmd)
 	case "app.timer.set", "app.timer.run", "app.timer.unset":
 		var name string
 		if action == "app.timer.set" {
@@ -473,10 +462,14 @@ func deploymentAuditView(app *server.AppState) map[string]any {
 			"caddy_template_sha256": hashString(slot.CaddyHandleTemplate),
 		}
 	}
-	return map[string]any{
+	view := map[string]any{
 		"active_slot": app.ActiveSlot,
 		"slots":       slots,
 	}
+	if app.DeployHook != "" {
+		view["deploy_hook"] = sliceFingerprint(append([]string{app.DeployHook}, app.DeployHookArgs...))
+	}
+	return view
 }
 
 func caddyAuditView(state *server.CaddyState) map[string]any {

@@ -176,6 +176,12 @@ func newAppInitCmd() *cobra.Command {
 				return fmt.Errorf("app %q already exists", appName)
 			}
 
+			if owner, ok := strings.CutSuffix(appName, systemd.DeployHookSuffix); ok {
+				if app := state.Apps[owner]; app != nil && app.DeployHook != "" {
+					return fmt.Errorf("app unit conflicts with the deploy hook for %q", owner)
+				}
+			}
+
 			if err := caddy.CheckAppExclusivity(state, appName, askPath != ""); err != nil {
 				return err
 			}
@@ -385,6 +391,9 @@ func newAppDeleteCmd() *cobra.Command {
 			if !yes {
 				fmt.Printf("This will permanently delete app %q:\n", appName)
 				fmt.Printf("  - Stop systemd services (%s@blue, %s@green)\n", appName, appName)
+				if state.Apps[appName].DeployHook != "" {
+					fmt.Println("  - Remove the deploy hook unit")
+				}
 				if n := len(state.Apps[appName].Timers); n > 0 {
 					fmt.Printf("  - Stop and remove %d scheduled job(s) and their timers\n", n)
 				}
@@ -410,6 +419,11 @@ func newAppDeleteCmd() *cobra.Command {
 			// If deletion stops before web teardown, restore active schedules
 			// from the still-committed state, including after a Caddy failure.
 			app := state.Apps[appName]
+			if app.DeployHook != "" {
+				if err := systemd.RemoveDeployHook(client, appName); err != nil {
+					return err
+				}
+			}
 			var removed []string
 			restoreTimers := func(cause error) error {
 				if len(removed) == 0 {

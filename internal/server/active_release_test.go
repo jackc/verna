@@ -309,3 +309,36 @@ func TestCheckReleaseExecutables(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployHookExecutablePreflight(t *testing.T) {
+	root := t.TempDir()
+	app := &AppState{
+		ExecPath: "web", DeployHook: "tool's $PATH", DeployHookArgs: []string{"private"},
+		Timers: map[string]Timer{"backup": {ExecPath: "web"}},
+	}
+	if err := os.WriteFile(filepath.Join(root, app.ExecPath), nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localStateRemote{}
+	hook := filepath.Join(root, app.DeployHook)
+	for _, mode := range []os.FileMode{0, 0644} {
+		if mode != 0 {
+			if err := os.WriteFile(hook, nil, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := CheckReleaseExecutables(remote, root, app)
+		if err == nil || !strings.Contains(err.Error(), "deploy hook executable") || strings.Contains(err.Error(), "private") {
+			t.Fatalf("unexpected preflight result: %v", err)
+		}
+		if err := CheckRollbackExecutables(remote, root, app); err != nil {
+			t.Fatalf("rollback checked the hook: %v", err)
+		}
+	}
+	if err := os.Chmod(hook, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckReleaseExecutables(remote, root, app); err != nil {
+		t.Fatal(err)
+	}
+}

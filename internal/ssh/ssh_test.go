@@ -1,10 +1,77 @@
 package ssh
 
 import (
+	"io"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	cryptossh "golang.org/x/crypto/ssh"
 )
+
+type keepAliveConn struct {
+	cryptossh.Conn
+	t        *testing.T
+	requests atomic.Int32
+	closed   bool
+}
+
+func (c *keepAliveConn) SendRequest(name string, reply bool, payload []byte) (bool, []byte, error) {
+	if name != "keepalive@openssh.com" || !reply || len(payload) != 0 {
+		c.t.Errorf("unexpected request %q reply=%v payload=%q", name, reply, payload)
+	}
+	if c.requests.Add(1) == 3 {
+		return false, nil, io.EOF
+	}
+	return false, nil, nil
+}
+
+func (c *keepAliveConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestKeepAliveSharedTransport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &keepAliveConn{t: t}
+		root := newClient(&cryptossh.Client{Conn: conn})
+		lease, err := root.Retain()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(keepAliveInterval + time.Second)
+		synctest.Wait()
+		if conn.requests.Load() != 1 {
+			t.Fatalf("got %d keepalives for two leases", conn.requests.Load())
+		}
+		root.Close()
+		time.Sleep(keepAliveInterval)
+		synctest.Wait()
+		if conn.requests.Load() != 2 || conn.closed {
+			t.Fatal("first close stopped the transport or a negative reply stopped keepalives")
+		}
+		lease.Close()
+		time.Sleep(2 * keepAliveInterval)
+		synctest.Wait()
+		if !conn.closed || conn.requests.Load() != 2 {
+			t.Fatal("keepalives outlived the final lease")
+		}
+	})
+}
+
+func TestKeepAliveStopsOnTransportError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &keepAliveConn{t: t}
+		client := newClient(&cryptossh.Client{Conn: conn})
+		defer client.Close()
+		time.Sleep(5 * keepAliveInterval)
+		synctest.Wait()
+		if conn.requests.Load() != 3 {
+			t.Fatalf("got %d requests, want 3 through transport error", conn.requests.Load())
+		}
+	})
+}
 
 func TestRetainedClientClosesTransportAfterFinalLease(t *testing.T) {
 	closeCalls := 0

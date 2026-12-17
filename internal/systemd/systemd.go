@@ -9,10 +9,13 @@ import (
 	"regexp"
 	"strings"
 	"text/template"
+	"unicode/utf8"
 
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/ssh"
 )
+
+var unitNamePart = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
 
 type UnitConfig struct {
 	AppName   string
@@ -100,6 +103,23 @@ func ValidateExecPath(p string) error {
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
 			return fmt.Errorf("exec path must not contain %q: %q", "..", p)
+		}
+	}
+	return nil
+}
+
+// ValidateReleaseCommand checks a deploy hook or scheduled job before
+// rendering its literal arguments into a oneshot unit.
+func ValidateReleaseCommand(path string, args []string) error {
+	if err := ValidateExecPath(path); err != nil {
+		return err
+	}
+	if !utf8.ValidString(path) || strings.HasSuffix(path, "/") || path == "." || strings.HasSuffix(path, "/.") {
+		return fmt.Errorf("expected a relative executable file path")
+	}
+	for _, arg := range args {
+		if !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+			return fmt.Errorf("arguments must be UTF-8 without NUL bytes")
 		}
 	}
 	return nil
@@ -361,7 +381,7 @@ func prefixExecIgnoreFailure(content string) string {
 // installed under /etc/systemd/system, which stays on the load path. With an
 // empty dropInContent an already-installed drop-in is therefore still
 // included in verification, matching what systemd will actually load.
-func VerifyUnit(client *ssh.Client, unitFileName, unitContent, dropInContent string) error {
+func VerifyUnit(client unitRemote, unitFileName, unitContent, dropInContent string) error {
 	verifyName := strings.Replace(unitFileName, "@.", "@verify.", 1)
 	return verifyUnits(client, unitFileName, dropInContent, map[string]string{verifyName: unitContent})
 }
@@ -413,6 +433,35 @@ func verifyUnits(client unitRemote, unitFileName, dropInContent string, units ma
 	// temp dir path and pass through.
 	if strings.Contains(output, dir+"/") {
 		return fmt.Errorf("unit %s (with drop-in, if any) failed systemd-analyze verify:\n%s", unitFileName, strings.TrimSpace(output))
+	}
+	return nil
+}
+
+// Stage all uploads before saving. On verification, upload or revision
+// failure both the previous state and the installed units remain intact.
+func installUnitFiles(client unitRemote, units map[string]string, save func() error) error {
+	const target = "/etc/systemd/system/"
+	out, err := client.Run("mktemp -d " + target + ".verna-XXXXXX")
+	if err != nil {
+		return err
+	}
+	dir := strings.TrimSpace(out)
+	defer client.Run(fmt.Sprintf("rm -rf %q", dir))
+	for name, content := range units {
+		if err := client.Upload(strings.NewReader(content), dir+"/"+name); err != nil {
+			return fmt.Errorf("staging %s: %w", name, err)
+		}
+	}
+	if save != nil {
+		if err := save(); err != nil {
+			return err
+		}
+	}
+	if _, err := client.Run(fmt.Sprintf("mv -f -- %q/* %s && systemctl daemon-reload", dir, target)); err != nil {
+		if save != nil {
+			return fmt.Errorf("configuration saved but systemd unit installation failed: %w", err)
+		}
+		return fmt.Errorf("installing systemd units: %w", err)
 	}
 	return nil
 }

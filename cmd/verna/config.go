@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -49,6 +50,8 @@ func newConfigListCmd() *cobra.Command {
 			printSetting("health-check-timeout", fmt.Sprintf("%d", app.HealthCheckTimeout))
 			printSetting("release-retention", fmt.Sprintf("%d", app.ReleaseRetention))
 			printSetting("exec-args", strings.Join(app.ExecArgs, ", "))
+			printSetting("deploy-hook", app.DeployHook)
+			printSetting("deploy-hook-args", formatHookArgs(app.DeployHookArgs))
 			printSetting("memory-max", app.MemoryMax)
 			printSetting("cpu-quota", app.CPUQuota)
 			systemdDropIn := ""
@@ -111,6 +114,10 @@ func newConfigGetCmd() *cobra.Command {
 				fmt.Println(app.ReleaseRetention)
 			case "exec-args":
 				fmt.Println(strings.Join(app.ExecArgs, ", "))
+			case "deploy-hook":
+				fmt.Println(app.DeployHook)
+			case "deploy-hook-args":
+				fmt.Println(formatHookArgs(app.DeployHookArgs))
 			case "memory-max":
 				fmt.Println(app.MemoryMax)
 			case "cpu-quota":
@@ -122,7 +129,7 @@ func newConfigGetCmd() *cobra.Command {
 			case "caddy-server":
 				fmt.Println(app.CaddyServer)
 			default:
-				return fmt.Errorf("unknown config key %q (valid keys: domains, on-demand-tls-ask, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
+				return fmt.Errorf("unknown config key %q (valid keys: domains, on-demand-tls-ask, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, deploy-hook, deploy-hook-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
 			}
 
 			return nil
@@ -132,4 +139,13 @@ func newConfigGetCmd() *cobra.Command {
 
 func printSetting(label, value string) {
 	fmt.Printf("%-22s %s\n", label+":", value)
+}
+
+// Preserve empty arguments, embedded commas and line breaks in CLI output.
+func formatHookArgs(args []string) string {
+	if len(args) == 0 {
+		return "[]"
+	}
+	data, _ := json.Marshal(args)
+	return string(data)
 }

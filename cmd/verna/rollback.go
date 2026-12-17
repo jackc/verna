@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/verna/internal/caddy"
 	"github.com/jackc/verna/internal/health"
 	"github.com/jackc/verna/internal/server"
+	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
 )
 
@@ -61,6 +62,14 @@ func newRollbackCmd() *cobra.Command {
 				return fmt.Errorf("no previous release in %s slot to roll back to", targetSlot)
 			}
 
+			// An interrupted deploy can leave a migration running even after
+			// the state lock is released. Protect its slot and environment.
+			if app.DeployHook != "" {
+				if err := systemd.CheckDeployHookIdle(client, appName); err != nil {
+					return fmt.Errorf("cannot reuse rollback slot: %w", err)
+				}
+			}
+
 			appDir := fmt.Sprintf("%s/apps/%s", defaultRootDir, appName)
 			targetUnit := fmt.Sprintf("%s@%s.service", appName, targetSlot)
 
@@ -73,7 +82,7 @@ func newRollbackCmd() *cobra.Command {
 			// A job may have been added since the previous release. Warn
 			// without preventing an emergency rollback of the web service.
 			if len(app.Timers) > 0 {
-				if err := server.CheckReleaseExecutables(client, appDir+"/slots/"+targetSlot, app); err != nil {
+				if err := server.CheckRollbackExecutables(client, appDir+"/slots/"+targetSlot, app); err != nil {
 					fmt.Fprintf(os.Stderr, "  Warning: checking rollback executables: %v\n", err)
 				}
 			}
