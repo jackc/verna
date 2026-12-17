@@ -280,22 +280,6 @@ func newAppInitCmd() *cobra.Command {
 				return err
 			}
 
-			if askPath == "" {
-				fmt.Println("Configuring Caddy route...")
-				if err := caddy.EnsureServerRoutes(client, serverName); err != nil {
-					return fmt.Errorf("ensuring Caddy routes: %w", err)
-				}
-				if err := caddy.AddAppRoute(client, caddy.RouteConfig{
-					AppName:             appName,
-					CaddyServer:         serverName,
-					Domains:             domains,
-					Port:                bluePort,
-					CaddyHandleTemplate: caddy.DefaultHandleTemplate,
-				}); err != nil {
-					return fmt.Errorf("adding Caddy route: %w", err)
-				}
-			}
-
 			// Register app in state.
 			state.NextPort += 2
 			state.Apps[appName] = &server.AppState{
@@ -317,6 +301,16 @@ func newAppInitCmd() *cobra.Command {
 					"blue":  {Port: bluePort},
 					"green": {Port: greenPort},
 				},
+			}
+
+			if askPath == "" {
+				fmt.Println("Configuring Caddy route...")
+				if err := caddy.EnsureServerRoutes(client, serverName); err != nil {
+					return fmt.Errorf("ensuring Caddy routes: %w", err)
+				}
+				if err := caddy.AddAppRoute(client, caddy.StateRoute(defaultRootDir, appName, state.Apps[appName])); err != nil {
+					return fmt.Errorf("adding Caddy route: %w", err)
+				}
 			}
 
 			// Write updated state.

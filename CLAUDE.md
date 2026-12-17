@@ -129,6 +129,13 @@ Verna-managed files within a release/slot directory are stored under a `.verna/`
 - `.verna/caddy-handle-template.json` — the Caddy handle template used for this deployment
 
 ### Deploy state machine
+Before the first deploy, fixed domains serve a static 503 response. Keep
+init, config changes, sync and state-write compensation consistent. Deploy
+replaces older clients' direct blue proxy before reusing that slot.
+On startup or health failure, stop and disable only the uncommitted
+target. In-place configuration and environment changes share a health
+check and keep the live slot enabled and its new settings saved on failure.
+
 Deploy targets the inactive slot. It uploads and unpacks the tarball, updates the slot symlink, writes the Caddy template and env file to `.verna/`, reconciles systemd units, runs pending setup and waits for any deploy hook. Deploy and rollback restart the target service and check its health before switching Caddy's upstream via its admin API (localhost:2019). If writing `verna.json` fails, Verna restores the route and stops the new target. Only after `CommitAppSwitch` succeeds do both commands atomically replace `slots/active` and stop the old slot. A link update failure warns and leaves the committed switch in place.
 
 ### Systemd unit as derived state

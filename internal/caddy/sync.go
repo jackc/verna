@@ -329,7 +329,11 @@ func buildSyncPlan(state *server.ServerState, rootDir string, live liveSnapshot,
 				refs[0].isTopLevel() &&
 				jsonSemanticallyEqual(refs[0].raw, expected) {
 				item.Disposition = SyncInSync
-				item.Detail = fmt.Sprintf("matches state slot %s", slotName)
+				if app.ActiveSlot == "" {
+					item.Detail = "waiting for first deployment"
+				} else {
+					item.Detail = fmt.Sprintf("matches state slot %s", slotName)
+				}
 			} else {
 				matchesOtherSlot, err := routeMatchesOtherSlot(refs[0].raw, rootDir, appName, app)
 				if err != nil {
@@ -445,7 +449,7 @@ func expectedRoute(rootDir, appName string, app *server.AppState) (json.RawMessa
 	template := ""
 	if slotName == "" {
 		slotName = "blue"
-		template = DefaultHandleTemplate
+		template = pendingHandleTemplate
 	} else {
 		template = app.EffectiveCaddyHandleTemplate(slotName)
 	}
@@ -682,8 +686,7 @@ func verifyActiveDeployment(client *ssh.Client, appName string, app *server.AppS
 		return fmt.Errorf("app state is missing")
 	}
 	if app.ActiveSlot == "" {
-		// app init intentionally creates the initial blue route before any
-		// deployment exists.
+		// No upstream is needed for the initial 503 response.
 		return nil
 	}
 	slot, ok := app.Slots[app.ActiveSlot]

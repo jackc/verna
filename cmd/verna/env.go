@@ -250,7 +250,7 @@ func newEnvSetCmd() *cobra.Command {
 	return markAudited(&cobra.Command{
 		Use:   "set KEY=VAL|KEY [...]",
 		Short: "Set one or more environment variables",
-		Long: `Sets environment variables and restarts the active slot if deployed.
+		Long: `Sets environment variables and, if deployed, restarts the active slot and checks its health.
 
 A bare KEY (no "=") reads the value from stdin instead of the command line, so
 that secrets stay out of the shell history and the process table. On a terminal
@@ -321,7 +321,7 @@ func newEnvUnsetCmd() *cobra.Command {
 	return markAudited(&cobra.Command{
 		Use:   "unset KEY [KEY2 ...]",
 		Short: "Remove one or more environment variables",
-		Long:  "Removes environment variables and restarts the active slot if deployed.",
+		Long:  "Removes environment variables and, if deployed, restarts the active slot and checks its health.",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -393,20 +393,18 @@ func syncEnvToActiveSlot(client *ssh.Client, rootDir, appName string, app *serve
 	slot := app.Slots[app.ActiveSlot]
 	slotDir := fmt.Sprintf("%s/apps/%s/slots/%s", rootDir, appName, app.ActiveSlot)
 
-	// Check that the slot symlink actually exists.
-	if _, err := client.Run(fmt.Sprintf("test -L %s", slotDir)); err != nil {
-		fmt.Printf("Warning: slot %s symlink does not exist; env vars saved to config only.\n", app.ActiveSlot)
-		return nil
+	// Only an undeployed app can succeed without applying the change.
+	if _, err := client.Run(fmt.Sprintf("test -L %s && test -d %s", slotDir, slotDir)); err != nil {
+		return fmt.Errorf("environment changes were saved, but the active slot link could not be verified: %w", err)
 	}
 
 	if err := server.WriteRuntimeEnv(client, rootDir, appName, app.ActiveSlot, slot.Port, app.Env); err != nil {
-		return fmt.Errorf("writing runtime.env: %w", err)
+		return fmt.Errorf("environment changes were saved, but writing runtime.env failed: %w", err)
 	}
 
-	unitName := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
-	fmt.Printf("Restarting %s...\n", unitName)
-	if _, err := client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
-		return fmt.Errorf("restarting %s: %w", unitName, err)
+	if err := restartActiveSlot(client, appName, app); err != nil {
+		return fmt.Errorf("environment changes were saved, but the active slot (%s) is not healthy after the restart: %w\n"+
+			"The app may be DOWN. Check `verna app logs` and correct the environment with `verna app env set` or `verna app env unset`.", app.ActiveSlot, err)
 	}
 
 	fmt.Println("Done.")

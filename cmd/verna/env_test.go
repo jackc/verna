@@ -2,7 +2,10 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/jackc/verna/internal/server"
 )
 
 // withStdin replaces os.Stdin with a pipe carrying content. The read end is not
@@ -153,5 +156,18 @@ func TestResolveStdinValuesErrors(t *testing.T) {
 	empty := []envAssignment{{key: "SECRET_KEY", fromStdin: true}}
 	if err := resolveStdinValues(nil, empty); err == nil {
 		t.Error("empty piped stdin: expected error, got nil")
+	}
+}
+
+func TestEnvChangesRequireLiveSlotAfterDeployment(t *testing.T) {
+	app := &server.AppState{}
+	// A nil SSH client fails any attempt to touch the server.
+	if err := syncEnvToActiveSlot(nil, "/var/lib/verna", "app", app); err != nil {
+		t.Fatalf("before deployment: %v", err)
+	}
+	app.ActiveSlot = "blue"
+	err := syncEnvToActiveSlot(nil, "/var/lib/verna", "app", app)
+	if err == nil || !strings.Contains(err.Error(), "environment changes were saved") {
+		t.Fatalf("could not verify active slot but got %v", err)
 	}
 }

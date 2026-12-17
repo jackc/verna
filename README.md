@@ -28,7 +28,15 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 14. Stop the old slot
 15. Prune old releases beyond the retention limit
 
-If the health check fails, the old slot stays live — nothing changes. If the state write after a traffic switch fails, Verna restores the old route and stops the new target rather than reporting a successful deploy with stale state. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
+If the target fails to start or pass its health check, Verna stops and
+disables it. The old slot stays live. If the state write after a traffic
+switch fails, Verna restores the old route before stopping and disabling
+the target. If restoration fails, Verna leaves the target running because
+Caddy may still route requests to it.
+
+Verna refreshes the systemd unit before the restart and health check.
+This gives unit template upgrades the same blue/green protection as the
+release itself. `verna app status` reports pending unit upgrades.
 
 ## Installation
 
@@ -426,7 +434,9 @@ alter or remove local journal data.
 verna --ssh-host myserver app --app myapp init --domain myapp.example.com --exec-path bin/myapp
 ```
 
-Creates the directory structure, system user, systemd template unit, and Caddy route on the server. Registers the app in `verna.json` with auto-assigned ports.
+Creates the directory structure, system user and systemd template unit, and registers the app in `verna.json` with auto-assigned ports.
+
+For fixed domains, Caddy returns HTTP 503 until the first deployment passes its health check. This keeps the domain configured for automatic HTTPS while the app starts. If an older Verna client already set up a proxy to blue, the first deploy or `server caddy sync` replaces it with the 503 response. On-demand TLS apps have no public route until the first healthy deployment.
 
 Options:
 - `--exec-path` (required) — relative path to the executable within the artifact directory (e.g. `bin/myapp`); must not be absolute or contain `..`
@@ -555,6 +565,39 @@ The file is read locally, verified together with the base unit via `systemd-anal
 
 Anything the base unit sets can be overridden — add `WatchdogSec=`, extra `ReadWritePaths=`, relax `RestrictAddressFamilies=`, or clear a list setting with an empty assignment (e.g. `SystemCallFilter=` on a line by itself). Note that a drop-in applies to both slots as soon as the active slot restarts, so unlike a deploy it is not blue/green-gated — the post-restart health check is the safety net.
 
+#### Systemd readiness and watchdog
+
+The default web service uses `Type=exec`. For apps that implement
+[systemd notifications](https://www.freedesktop.org/software/systemd/man/255/systemd.service.html),
+add these settings to the [drop-in](#systemd-drop-in). Omit `WatchdogSec`
+if the app only signals readiness.
+
+```ini
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30s
+WatchdogSec=20s
+```
+
+The main process must send `READY=1` when startup finishes. Verna waits
+for systemd to finish the restart before starting the HTTP health check.
+`TimeoutStartSec` and `--health-check-timeout` apply separately. Deploy
+and rollback still require HTTP health and any configured TLS permission
+checks before switching traffic.
+
+With the watchdog enabled, the main process should send `WATCHDOG=1`
+[every half interval](https://www.freedesktop.org/software/systemd/man/latest/sd_watchdog_enabled.html)
+while the app is making progress. For the example above, that means every
+10 seconds. Read `WATCHDOG_USEC` to follow the configured interval. If
+heartbeats stop, systemd terminates and restarts the service.
+
+**Check both releases before enabling these settings.** The drop-in
+restarts the live slot immediately and also applies on rollback. A release
+that never signals readiness will time out. One that signals readiness
+but never sends heartbeats can pass deployment checks and then restart
+repeatedly. Restore the previous drop-in to recover.
+
 #### Setup script (host provisioning)
 
 Some apps need host-level dependencies the artifact cannot carry — shared libraries from apt for headless Chromium, ImageMagick, ffmpeg, fonts, etc. The setup script is verna's sanctioned, tracked way to provision the host per app. It runs *as root on the host*, outside the app's sandbox — distinct from anything running from a release as the app user.
@@ -663,6 +706,12 @@ verna --ssh-host myserver app --app myapp env get DATABASE_URL
 # Remove a variable (restarts the active slot)
 verna --ssh-host myserver app --app myapp env unset SECRET_KEY
 ```
+
+Before the first deployment, `env set` and `env unset` only save state.
+After deployment they restart the active slot in place and wait for its
+HTTP health check. If the restart or check fails, the command returns an
+error and the changes remain saved. Check `verna app logs` and correct
+the environment with `verna app env set` or `verna app env unset`.
 
 Environment variables are stored in `verna.json` and written to each slot's `.verna/env/runtime.env` file. The `PORT` variable and the `VERNA_` name prefix (e.g. `VERNA_APP`, `VERNA_SLOT`) are reserved and managed automatically by verna. Names must be letters, digits and underscores and may not start with a digit, matching what systemd accepts. Values may not contain newlines, since `runtime.env` is line-oriented.
 

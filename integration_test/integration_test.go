@@ -256,6 +256,24 @@ func runOnServer(t *testing.T, command string) string {
 	return out
 }
 
+func assertTargetStopped(t *testing.T, slot string) {
+	t.Helper()
+	unit := testAppName + "@" + slot + ".service"
+	out := runOnServer(t, "systemctl show -p ActiveState -p UnitFileState "+unit)
+	if !strings.Contains(out, "UnitFileState=disabled") ||
+		(!strings.Contains(out, "ActiveState=inactive") && !strings.Contains(out, "ActiveState=failed")) {
+		t.Fatalf("failed target %s must remain stopped and disabled: %s", unit, out)
+	}
+}
+
+func assertPendingRoute(t *testing.T) {
+	t.Helper()
+	out := runOnServer(t, `curl -sS -o /dev/null -w '%{http_code}' -H 'Host: `+testDomain+`' http://127.0.0.1/health`)
+	if out != "503" {
+		t.Fatalf("expected HTTP 503 before first healthy deployment, got %q", out)
+	}
+}
+
 func assertActiveRelease(t *testing.T, slot string) {
 	t.Helper()
 	if slot == "" {
@@ -484,6 +502,7 @@ func TestFullLifecycle(t *testing.T) {
 			t.Fatalf("unexpected output: %s", out)
 		}
 		assertActiveRelease(t, "")
+		assertPendingRoute(t)
 	})
 	if t.Failed() {
 		return
@@ -622,6 +641,31 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	t.Run("FirstDeployStartupTimeout", func(t *testing.T) {
+		// Simulate an app initialized by an older client that proxied to blue.
+		const legacy = `{"@id":"verna_` + testAppName + `","match":[{"host":["` + testDomain + `"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"127.0.0.1:18001"}]}]}`
+		runOnServer(t, `curl -sf -X PATCH -H 'Content-Type: application/json' -d '`+legacy+`' http://localhost:2019/id/verna_`+testAppName)
+
+		// The test app serves HTTP but never sends READY=1.
+		path := filepath.Join(t.TempDir(), "notify.conf")
+		if err := os.WriteFile(path, []byte("[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=2s\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set", "--systemd-dropin-path", path)
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+		if !strings.Contains(stderr, "restarting "+testAppName+"@blue.service") {
+			t.Fatal(stderr)
+		}
+		assertTargetStopped(t, "blue")
+		assertPendingRoute(t)
+		assertActiveRelease(t, "")
+		runVernaOK(t, "app", "--app", testAppName, "config", "set", "--systemd-dropin-path", "")
+	})
+	if t.Failed() {
+		return
+	}
+
 	// DeployFirst
 	t.Run("DeployFirst", func(t *testing.T) {
 		out := runVernaOK(t, "app", "--app", testAppName, "deploy",
@@ -641,6 +685,29 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(healthOut, "ok") {
 			t.Fatalf("app not reachable through Caddy: %s", healthOut)
 		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("EnvRestartHealth", func(t *testing.T) {
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/internal/tls-ask", "--health-check-timeout", "1")
+		for _, change := range [][]string{{"set", "ENV_CHECK=saved"}, {"unset", "ENV_CHECK"}} {
+			_, stderr := runVernaFail(t, append([]string{"app", "--app", testAppName, "env"}, change...)...)
+			for _, want := range []string{"environment changes were saved", "HTTP 404", "verna app env", "verna app logs"} {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("expected %q in %s", want, stderr)
+				}
+			}
+			out := runVernaOK(t, "app", "--app", testAppName, "env", "list")
+			if strings.Contains(out, "ENV_CHECK=saved") != (change[0] == "set") {
+				t.Fatalf("unexpected saved environment after %s", change[0])
+			}
+			runOnServer(t, "systemctl is-enabled --quiet "+testAppName+"@blue.service && systemctl is-active --quiet "+testAppName+"@blue.service")
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/health", "--health-check-timeout", "20")
 	})
 	if t.Failed() {
 		return
@@ -734,6 +801,7 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(stderr, "health check failed") {
 			t.Fatal(stderr)
 		}
+		assertTargetStopped(t, "green")
 		// Check before timer run has a chance to repair the link.
 		assertActiveRelease(t, "blue")
 		if runJob(t) != firstRelease {
@@ -816,6 +884,7 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(stderr, "health check failed, rollback aborted") {
 			t.Fatal(stderr)
 		}
+		assertTargetStopped(t, "green")
 		assertActiveRelease(t, "blue")
 		if after := runOnServer(t, "stat -c %i "+activeLink); after != before {
 			t.Fatal("failed rollback replaced slots/active")
@@ -1047,8 +1116,19 @@ exec /usr/bin/caddy.default "$@"
 			t.Fatalf("exec-path not saved after failed health check: %q", out)
 		}
 
+		// A startup error during env set must report the saved change even
+		// when there was no opportunity to run the HTTP health check.
+		_, stderr = runVernaFail(t, "app", "--app", testAppName, "env", "set", "ENV_RESTART=saved")
+		if !strings.Contains(stderr, "environment changes were saved") || !strings.Contains(stderr, "verna app logs") {
+			t.Fatal(stderr)
+		}
+		if value := runVernaOK(t, "app", "--app", testAppName, "env", "get", "ENV_RESTART"); strings.TrimSpace(value) != "saved" {
+			t.Fatal("environment change lost after failed restart")
+		}
+
 		// Restoring a good exec path restarts the slot and passes the health check.
 		runVernaOK(t, "app", "--app", testAppName, "config", "set", "--exec-path", "testapp")
+		runVernaOK(t, "app", "--app", testAppName, "env", "unset", "ENV_RESTART")
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
 		if !strings.Contains(healthOut, "ok") {
 			t.Fatalf("app not reachable through Caddy after exec-path restore: %s", healthOut)

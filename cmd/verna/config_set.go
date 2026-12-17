@@ -6,10 +6,8 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/jackc/verna/internal/caddy"
-	"github.com/jackc/verna/internal/health"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
@@ -277,19 +275,8 @@ func newConfigSetCmd() *cobra.Command {
 						}
 					}
 
-					// Restart active slot if deployed. This is the one restart with no
-					// blue/green protection, so health-check it and report loudly.
 					if app.ActiveSlot != "" {
-						unitName := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
-						fmt.Printf("Restarting %s...\n", unitName)
-						if _, err := client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
-							healthCheckErr = fmt.Errorf("restarting %s: %w", unitName, err)
-						} else {
-							port := app.Slots[app.ActiveSlot].Port
-							timeout := time.Duration(app.HealthCheckTimeout) * time.Second
-							fmt.Printf("Waiting for health check (http://127.0.0.1:%d%s)...\n", port, app.HealthCheckPath)
-							healthCheckErr = health.WaitForHealthy(client, port, app.HealthCheckPath, timeout)
-						}
+						healthCheckErr = restartActiveSlot(client, appName, app)
 					}
 				}
 

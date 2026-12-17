@@ -1,7 +1,6 @@
 package deploy
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/verna/internal/caddy"
-	"github.com/jackc/verna/internal/health"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/ssh"
 	"github.com/jackc/verna/internal/systemd"
@@ -94,6 +92,15 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	// Step 5: Set ownership.
 	if _, err := cfg.Client.Run(fmt.Sprintf("chown -R %s:%s %s", app.User, app.Group, releaseDir)); err != nil {
 		return nil, fmt.Errorf("setting release ownership: %w", err)
+	}
+
+	// Older clients pointed fixed domains straight at blue during app init.
+	// Replace that route before a reused slot can start serving this release.
+	previousRouteCfg := caddy.StateRoute(cfg.RootDir, cfg.AppName, app)
+	if activeSlot == "" && app.OnDemandTLSAsk == "" {
+		if err := caddy.UpdateAppRoute(cfg.Client, previousRouteCfg); err != nil {
+			return nil, fmt.Errorf("protecting first deployment from public traffic: %w", err)
+		}
 	}
 
 	// A failed or interrupted earlier deploy can leave the inactive web
@@ -181,24 +188,10 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 	}
 
-	// Step 12: Enable and restart systemd unit.
-	fmt.Printf("  Starting %s...\n", unitName)
-	if _, err := cfg.Client.Run(fmt.Sprintf("systemctl enable %s", unitName)); err != nil {
-		return nil, fmt.Errorf("enabling %s: %w", unitName, err)
+	// Steps 12–13: Start and health check the inactive slot.
+	if err := StartTarget(cfg.Client, unitName, targetPort, app, "deploy"); err != nil {
+		return nil, err
 	}
-	if _, err := cfg.Client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
-		return nil, fmt.Errorf("restarting %s: %w", unitName, err)
-	}
-
-	// Step 13: Health check.
-	healthTimeout := time.Duration(app.HealthCheckTimeout) * time.Second
-	fmt.Printf("  Waiting for health check (http://127.0.0.1:%d%s)...\n", targetPort, app.HealthCheckPath)
-	if err := health.WaitForHealthy(cfg.Client, targetPort, app.HealthCheckPath, healthTimeout); err != nil {
-		// Stop the failed slot — old slot remains untouched.
-		cfg.Client.Run(fmt.Sprintf("systemctl stop %s", unitName))
-		return nil, fmt.Errorf("health check failed, deploy aborted: %w", err)
-	}
-	fmt.Println("  Health check passed")
 
 	// Step 14: Switch the Caddy route and durably record the new traffic
 	// state. The old slot remains running until both operations succeed.
@@ -212,7 +205,6 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		CaddyHandleTemplate: cfg.CaddyHandleTemplate,
 		SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, targetSlot),
 	}
-	previousRouteCfg := caddy.StateRoute(cfg.RootDir, cfg.AppName, app)
 	previousTargetState := app.Slots[targetSlot]
 	previousLastModifiedBy := cfg.State.LastModifiedBy
 	persist := func() error {
@@ -230,16 +222,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 		return nil
 	}
-	cleanupTarget := func() error {
-		var cleanupErrors []error
-		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl stop %s", unitName)); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		}
-		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl disable %s", unitName)); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		}
-		return errors.Join(cleanupErrors...)
-	}
+	cleanupTarget := func() error { return StopAndDisable(cfg.Client, unitName) }
 	if err := caddy.CommitAppSwitch(cfg.Client, cfg.State, routeCfg, previousRouteCfg, persist, cleanupTarget); err != nil {
 		return nil, err
 	}
@@ -253,11 +236,8 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
-		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl stop %s", oldUnit)); err != nil {
-			fmt.Fprintf(os.Stderr, "  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
-		}
-		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl disable %s", oldUnit)); err != nil {
-			fmt.Fprintf(os.Stderr, "  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
+		if err := StopAndDisable(cfg.Client, oldUnit); err != nil {
+			fmt.Fprintf(os.Stderr, "  Warning: %v\n", err)
 		}
 	}
 

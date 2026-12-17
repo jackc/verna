@@ -42,8 +42,9 @@ func CommitRouteSwitch(
 	return nil
 }
 
-// StateRoute describes the public configuration before a switch. A pending
-// on-demand app has no public route until its first successful deployment.
+// StateRoute describes the public configuration before a switch. Until the
+// first healthy deployment, fixed domains return 503 and on-demand apps
+// have no public route. Restore the same behavior if persistence fails.
 func StateRoute(rootDir, name string, app *server.AppState) RouteConfig {
 	slot := app.ActiveSlot
 	if slot == "" {
@@ -59,7 +60,7 @@ func StateRoute(rootDir, name string, app *server.AppState) RouteConfig {
 		OnDemandTLSAsk:      app.OnDemandTLSAsk,
 	}
 	if app.ActiveSlot == "" {
-		cfg.CaddyHandleTemplate = DefaultHandleTemplate
+		cfg.CaddyHandleTemplate = pendingHandleTemplate
 		cfg.Pending = app.OnDemandTLSAsk != ""
 	}
 	return cfg

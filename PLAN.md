@@ -1,9 +1,9 @@
 # Verna roadmap
 
-**Next feature — optional systemd readiness and watchdog.** The active
-release pointer, scheduled jobs and deploy hook are in place. Maintenance
-work can proceed independently. See the [README](README.md) for current
-usage.
+The active release pointer, scheduled jobs, deploy hook and deployment
+safety fixes are in place. Dedicated systemd readiness and watchdog
+flags are [deferred](#optional-systemd-readiness-and-watchdog).
+See the [README](README.md) for current usage.
 
 ## Release status
 
@@ -121,35 +121,33 @@ retries and app deletion. A separate quiet oneshot ran across an SSH
 keepalive interval. Local race tests with live Caddy and `go vet ./...`
 passed.
 
+#### 4. Deployment and restart safety (complete)
+
+- [Deploy and rollback](internal/deploy/target.go) stop and disable the
+  target if enabling, starting or checking it fails. Both cleanup steps
+  run even if one fails. A failed Caddy restoration still leaves the
+  potentially live target running.
+- Fixed domains serve HTTP 503 until the first healthy release. Init,
+  pre-deploy domain changes, sync and switch recovery use the same
+  response. First deploy replaces older clients' direct blue proxy before
+  reusing the slot. On-demand TLS still waits to create a public route.
+- [Environment changes](cmd/verna/env.go) use the same
+  [post-restart health check](cmd/verna/restart.go) as configuration
+  changes. Failures report recovery steps and preserve the saved values.
+  Before the first deployment, environment changes only update state.
+
+Local tests passed with the race detector and `go vet ./...` passed.
+A live Caddy test confirmed the initial 503 response, a successful switch
+to a listening blue slot and restoration of the 503 response. The new
+SSH lifecycle cases still need a run on a disposable Ubuntu host.
+
 ## Planned work
 
 For new mutating commands, follow the existing state-locking, revision,
 and audit conventions. Keep secrets and raw executable arguments out of
 audit records. Document new commands and cover their failure paths.
 
-### 4. Optional systemd readiness and watchdog
-
-- Add `app config set --startup-notify=true|false` for apps that implement
-  `sd_notify`. Enabled units use `Type=notify` and `NotifyAccess=main`.
-  Keep `Type=exec` as the default.
-- Accept `--watchdog-sec <duration>` only with startup notification and
-  render `WatchdogSec=`.
-- Keep HTTP health checks and any configured TLS permission probes in
-  the traffic switch path.
-- Cover both settings in config list/get, unit reconciliation, validation,
-  documentation, and unit and integration tests.
-
-### 5. Independent reliability and maintenance improvements
-
-#### Check health after environment changes
-
-[`app env set` and `app env unset`](cmd/verna/env.go) save state and restart
-the active slot without checking its health. Reuse the post-restart check
-from [`app config set`](cmd/verna/config_set.go). Keep the saved settings
-on restart or health failure and return an error with recovery and log
-instructions. Preserve the existing save-only behavior before first deploy.
-
-#### Retry brief upstream restarts
+### Retry brief upstream restarts
 
 Add bounded `lb_try_duration` and `lb_try_interval` values to the
 [built-in Caddy proxy presets](internal/caddy/presets.go) and the
@@ -157,7 +155,7 @@ Add bounded `lb_try_duration` and `lb_try_interval` values to the
 refusal during a systemd restart. Preserve custom handle templates and
 existing deploy routing behavior.
 
-#### Manual release pruning
+### Manual release pruning
 
 Successful deploys already prune old releases. Add `verna app prune` using
 the existing [retention selection logic](internal/deploy/deploy.go).
@@ -165,6 +163,31 @@ Preserve releases referenced by either slot and report the releases
 actually removed.
 
 ## Deferred or out of scope
+
+### Optional systemd readiness and watchdog
+
+**Defer `--startup-notify` and `--watchdog-sec`.** Apps can opt in with a
+[systemd drop-in](README.md#systemd-readiness-and-watchdog) today. Verna
+already verifies the combined unit, saves the drop-in and reports drift.
+Keep `Type=exec` as the default.
+
+- **Readiness** adds the most value at boot and on automatic restarts.
+  With `Type=notify`, the blocking restart waits for `READY=1` before
+  Verna starts its HTTP check. Deploy and rollback already gate traffic
+  on HTTP health and any TLS permission probes. Systemd's startup timeout
+  is separate and can extend the time Verna holds the state lock.
+- **Watchdog supervision** can recover a hung app after Verna disconnects.
+  It requires a heartbeat tied to actual progress. A timer that keeps
+  pinging through a deadlock can hide the failure. A missing heartbeat
+  can put an otherwise healthy release into a restart loop.
+- **Dedicated flags** would improve discoverability, validation and audit
+  visibility. Revisit if repeated use justifies maintaining two ways to
+  configure the same directives. Older clients silently discard unknown
+  state fields, and a valid drop-in can override generated settings without
+  a verifier warning. Resolve both before adding flags. Systemd supports
+  a watchdog with `Type=exec`, so the two settings can be independent.
+
+### Other deferred work
 
 - Retain health-checked blue/green deployment. Socket activation would
   add an application contract and handoff complexity.

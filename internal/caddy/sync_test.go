@@ -72,22 +72,37 @@ func TestPlanRouteSyncClassifiesExpectedRouteStates(t *testing.T) {
 	}
 }
 
-func TestPlanRouteSyncInitialStateUsesBlueDefaultRoute(t *testing.T) {
+func TestFixedDomainBeforeFirstDeployment(t *testing.T) {
+	const root = "/var/lib/verna"
 	state := syncTestState("")
-	expected := mustRouteValue(t, RouteConfig{
-		AppName:             "app",
-		CaddyServer:         "public",
-		Domains:             []string{"app.example.com"},
-		Port:                18001,
-		CaddyHandleTemplate: DefaultHandleTemplate,
-		SlotDir:             "/var/lib/verna/apps/app/slots/blue",
-	})
-	plan, err := PlanRouteSync(state, "/var/lib/verna", mustJSON(t, configWithRoutes([]any{expected})), false)
-	if err != nil {
-		t.Fatalf("PlanRouteSync returned an error: %v", err)
+	app := state.Apps["app"]
+	// Init, domain updates and compensation must all agree with sync.
+	pending := StateRoute(root, "app", app)
+	want := []byte(`{"@id":"verna_app","match":[{"host":["app.example.com"]}],"handle":[{"handler":"static_response","status_code":503}]}`)
+	if got := mustJSON(t, mustRouteValue(t, pending)); !jsonSemanticallyEqual(got, want) {
+		t.Fatalf("unexpected initial route: %s", got)
 	}
-	if got := plan.Routes[0].Disposition; got != SyncInSync {
-		t.Fatalf("disposition = %q, want %q", got, SyncInSync)
+	legacy := pending
+	legacy.CaddyHandleTemplate = DefaultHandleTemplate
+	fake := newFakeCaddyAPI(configWithRoutes([]any{mustRouteValue(t, legacy)}))
+	httpServer := httptest.NewServer(http.HandlerFunc(fake.serveHTTP))
+	defer httpServer.Close()
+	api := adminAPI{client: httpServer.Client(), baseURL: httpServer.URL}
+	opts := SyncOptions{RootDir: root}
+	verify := func(name string, app *server.AppState) error {
+		return verifyActiveDeployment(nil, name, app)
+	}
+	plan, err := syncRoutes(api, state, opts, verify)
+	if err != nil || plan.Routes[0].Disposition != SyncDrifted || fake.mutationRequests != 1 {
+		t.Fatalf("repairing legacy proxy: %+v, %v", plan, err)
+	}
+	got := mustJSON(t, fake.server("public")["routes"].([]any)[0])
+	if !jsonSemanticallyEqual(got, want) {
+		t.Fatalf("repaired route: %s", got)
+	}
+	plan, err = syncRoutes(api, state, opts, verify)
+	if err != nil || plan.HasChanges() || fake.mutationRequests != 1 {
+		t.Fatalf("unexpected second sync: %+v, %v", plan, err)
 	}
 }
 

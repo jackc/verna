@@ -2,7 +2,11 @@ package caddy
 
 import "sort"
 
-// DefaultHandleTemplate is the proxy preset, used as fallback for pre-deploy Caddy routes.
+// Keep the domain match (and automatic HTTPS) without sending requests to
+// blue while the first release is starting or being health checked.
+const pendingHandleTemplate = `[{"handler":"static_response","status_code":503}]`
+
+// DefaultHandleTemplate is the proxy preset.
 const DefaultHandleTemplate = `[{"handler":"reverse_proxy","upstreams":[{"dial":"{{.Dial}}"}]}]`
 
 // Presets maps preset names to their Caddy handle template strings.

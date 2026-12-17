@@ -1,13 +1,11 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"github.com/jackc/verna/internal/caddy"
-	"github.com/jackc/verna/internal/health"
+	"github.com/jackc/verna/internal/deploy"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
@@ -93,24 +91,9 @@ func newRollbackCmd() *cobra.Command {
 				return fmt.Errorf("writing runtime.env: %w", err)
 			}
 
-			// Enable and restart the target slot's systemd unit.
-			fmt.Printf("  Starting %s...\n", targetUnit)
-			if _, err := client.Run(fmt.Sprintf("systemctl enable %s", targetUnit)); err != nil {
-				return fmt.Errorf("enabling %s: %w", targetUnit, err)
+			if err := deploy.StartTarget(client, targetUnit, target.Port, app, "rollback"); err != nil {
+				return err
 			}
-			if _, err := client.Run(fmt.Sprintf("systemctl restart %s", targetUnit)); err != nil {
-				return fmt.Errorf("restarting %s: %w", targetUnit, err)
-			}
-
-			// Health check.
-			healthTimeout := time.Duration(app.HealthCheckTimeout) * time.Second
-			fmt.Printf("  Waiting for health check (http://127.0.0.1:%d%s)...\n", target.Port, app.HealthCheckPath)
-			if err := health.WaitForHealthy(client, target.Port, app.HealthCheckPath, healthTimeout); err != nil {
-				// Stop the failed slot — active slot remains untouched.
-				client.Run(fmt.Sprintf("systemctl stop %s", targetUnit))
-				return fmt.Errorf("health check failed, rollback aborted: %w", err)
-			}
-			fmt.Println("  Health check passed")
 
 			// Switch Caddy traffic and durably record the new active slot
 			// before stopping the old one.
@@ -136,16 +119,7 @@ func newRollbackCmd() *cobra.Command {
 				}
 				return nil
 			}
-			cleanupTarget := func() error {
-				var cleanupErrors []error
-				if _, err := client.Run(fmt.Sprintf("systemctl stop %s", targetUnit)); err != nil {
-					cleanupErrors = append(cleanupErrors, err)
-				}
-				if _, err := client.Run(fmt.Sprintf("systemctl disable %s", targetUnit)); err != nil {
-					cleanupErrors = append(cleanupErrors, err)
-				}
-				return errors.Join(cleanupErrors...)
-			}
+			cleanupTarget := func() error { return deploy.StopAndDisable(client, targetUnit) }
 			if err := caddy.CommitAppSwitch(client, state, routeCfg, previousRouteCfg, persist, cleanupTarget); err != nil {
 				return fmt.Errorf("committing rollback traffic state: %w", err)
 			}
@@ -156,11 +130,8 @@ func newRollbackCmd() *cobra.Command {
 			// Stop and disable the old (previously active) slot.
 			oldUnit := fmt.Sprintf("%s@%s.service", appName, previousActiveSlot)
 			fmt.Printf("  Stopping %s...\n", oldUnit)
-			if _, err := client.Run(fmt.Sprintf("systemctl stop %s", oldUnit)); err != nil {
-				fmt.Fprintf(os.Stderr, "  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
-			}
-			if _, err := client.Run(fmt.Sprintf("systemctl disable %s", oldUnit)); err != nil {
-				fmt.Fprintf(os.Stderr, "  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
+			if err := deploy.StopAndDisable(client, oldUnit); err != nil {
+				fmt.Fprintf(os.Stderr, "  Warning: %v\n", err)
 			}
 
 			fmt.Printf("\nRollback complete:\n")
