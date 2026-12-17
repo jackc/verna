@@ -84,6 +84,12 @@ func newStatusCmd() *cobra.Command {
 				return nil
 			}
 
+			if drift, err := server.ActiveReleaseLinkDrift(client, defaultRootDir, appName, app); err != nil {
+				fmt.Println("Active link: unable to check slots/active")
+			} else if drift != "" {
+				fmt.Printf("Active link: out of sync — %s, expected %s\n", drift, app.ActiveSlot)
+			}
+
 			// Active slot info.
 			activeSlot := app.Slots[app.ActiveSlot]
 			fmt.Printf("\nActive:     %s (port %d)\n", app.ActiveSlot, activeSlot.Port)

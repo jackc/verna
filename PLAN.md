@@ -1,6 +1,6 @@
 # Verna roadmap
 
-**Next feature — active release pointer.** Scheduled jobs depend on it.
+**Next feature — scheduled jobs.** The active release pointer is in place.
 The deploy hook, readiness and watchdog settings, and maintenance work can
 proceed independently. The sections below give the suggested implementation
 order. See the [README](README.md) for current usage.
@@ -48,14 +48,27 @@ on ports 80 and 443.
   v0.8.0 rejects this state, even for reads. Disabling on-demand TLS
   restores the fixed-domain array and routing.
 
+#### 1. Active release pointer (complete)
+
+[Deploy](internal/deploy/deploy.go) and [rollback](cmd/verna/rollback.go)
+atomically publish [`slots/active`](README.md#server-layout) as a relative
+link to `blue` or `green` only after `CommitAppSwitch` succeeds. The link
+is absent before the first successful deployment. Failed switches leave
+it untouched. A link update failure warns on stderr without undoing the
+switch. After the first deploy, `app status` reports link drift read-only.
+[`StateLock.EnsureActiveReleaseLink`](internal/server/active_release.go)
+also repairs missing or incorrect links from the authoritative
+`active_slot` in `verna.json` without a redeploy.
+
 ### Outstanding verification
 
 Local tests passed with the race detector, including the live Caddy 2.11.7
 test using a local issuer. The full SSH lifecycle remains unverified on
 Ubuntu. Run [the integration suite](README.md#integration-tests) on a
-disposable Ubuntu 24.04 host and confirm `TestFullLifecycle/OnDemandTLS`
-runs. It covers first deployment, switching slots, rollback, rejected mixed
-configuration changes, sync repair, disable/re-enable, and deletion.
+disposable Ubuntu 24.04 host. Check the active link on first and subsequent
+deploys, rollback, failed rollback, and drift reporting. `TestFullLifecycle/OnDemandTLS`
+also covers a rejected first deployment, switching slots, rollback, rejected
+mixed configuration changes, sync repair, disable/re-enable, and deletion.
 Without `VERNA_TEST_SSH_HOST` the suite skips the remote lifecycle.
 
 ## Planned work
@@ -63,25 +76,6 @@ Without `VERNA_TEST_SSH_HOST` the suite skips the remote lifecycle.
 For new mutating commands, follow the existing state-locking, revision,
 and audit conventions. Keep secrets and raw executable arguments out of
 audit records. Document new commands and cover their failure paths.
-
-### 1. Active release pointer
-
-Add a stable symlink for tools that need the current release.
-
-```text
-/var/lib/verna/apps/<app>/slots/active -> blue|green
-```
-
-- Keep `active_slot` in `verna.json` authoritative. Leave the link absent
-  until the first successful deployment.
-- Atomically replace the link after `CommitAppSwitch` succeeds in
-  [deploy](internal/deploy/deploy.go) and [rollback](cmd/verna/rollback.go).
-  A failed health check, TLS probe, Caddy update, or state write must
-  leave the previous link intact.
-- Recreate a missing or incorrect link from state when configuring a
-  scheduled job so existing apps can adopt timers without redeploying.
-- Document the link in the [server layout](README.md#server-layout) and
-  test first deploy, subsequent deploy, rollback, failed switches, and repair.
 
 ### 2. Scheduled jobs
 
@@ -99,6 +93,11 @@ verna app timer unset <name>
 - Store each job's name, calendar expression, executable path, arguments,
   and optional randomized delay in the app's state. Validate these inputs
   and the generated units before installation.
+- In `timer set`, call `StateLock.EnsureActiveReleaseLink` before enabling
+  the timer so existing apps can adopt jobs without redeploying. Test
+  repair of both missing and incorrect links.
+- Prevent scheduled jobs from running an uncommitted release if the link
+  goes stale and a later deploy reuses the inactive slot.
 - Generate a oneshot service and timer per job. Resolve the working
   directory, executable, and `.verna/env/runtime.env` through `slots/active`.
   Reuse the app unit's user, sandbox, and resource settings through shared

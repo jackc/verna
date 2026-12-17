@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/jackc/verna/internal/caddy"
@@ -127,15 +128,18 @@ func newRollbackCmd() *cobra.Command {
 			if err := caddy.CommitAppSwitch(client, state, routeCfg, previousRouteCfg, persist, cleanupTarget); err != nil {
 				return fmt.Errorf("committing rollback traffic state: %w", err)
 			}
+			if err := stateLock.EnsureActiveReleaseLink(defaultRootDir, appName, app); err != nil {
+				fmt.Fprintf(os.Stderr, "  Warning: traffic switched to %s, but updating slots/active failed: %v\n", targetSlot, err)
+			}
 
 			// Stop and disable the old (previously active) slot.
 			oldUnit := fmt.Sprintf("%s@%s.service", appName, previousActiveSlot)
 			fmt.Printf("  Stopping %s...\n", oldUnit)
 			if _, err := client.Run(fmt.Sprintf("systemctl stop %s", oldUnit)); err != nil {
-				fmt.Printf("  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
+				fmt.Fprintf(os.Stderr, "  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
 			}
 			if _, err := client.Run(fmt.Sprintf("systemctl disable %s", oldUnit)); err != nil {
-				fmt.Printf("  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
+				fmt.Fprintf(os.Stderr, "  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
 			}
 
 			fmt.Printf("\nRollback complete:\n")

@@ -50,6 +50,7 @@ const (
 	testAppName  = "verna-itest"
 	testDomain   = "verna-itest.example.com"
 	vernaRootDir = "/var/lib/verna"
+	activeLink   = vernaRootDir + "/apps/" + testAppName + "/slots/active"
 )
 
 var (
@@ -236,6 +237,18 @@ func runOnServer(t *testing.T, command string) string {
 		t.Fatalf("remote command %q failed: %v\noutput: %s", command, err, out)
 	}
 	return out
+}
+
+func assertActiveRelease(t *testing.T, slot string) {
+	t.Helper()
+	if slot == "" {
+		runOnServer(t, "test ! -e "+activeLink+" && test ! -L "+activeLink)
+		return
+	}
+	got := runOnServer(t, "test -x "+activeLink+"/testapp && test -f "+activeLink+"/.verna/env/runtime.env && readlink "+activeLink)
+	if got != slot+"\n" {
+		t.Fatalf("slots/active points to %q, want %s", got, slot)
+	}
 }
 
 func downloadServerFile(t *testing.T, remotePath, localPath string) {
@@ -448,6 +461,7 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "initialized") {
 			t.Fatalf("unexpected output: %s", out)
 		}
+		assertActiveRelease(t, "")
 	})
 	if t.Failed() {
 		return
@@ -564,6 +578,7 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "blue") {
 			t.Fatalf("expected blue slot: %s", out)
 		}
+		assertActiveRelease(t, "blue")
 
 		// Verify the app is reachable through Caddy.
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
@@ -605,6 +620,17 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "blue") {
 			t.Fatalf("active slot not shown: %s", out)
 		}
+		if strings.Contains(out, "Active link:") {
+			t.Fatalf("unexpected active link warning: %s", out)
+		}
+		// Simulate an app deployed before slots/active existed. Status must
+		// leave it missing for the next deploy to repair.
+		runOnServer(t, "unlink "+activeLink)
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "Active link: out of sync — missing, expected blue") {
+			t.Fatalf("missing link not reported: %s", out)
+		}
+		assertActiveRelease(t, "")
 	})
 	if t.Failed() {
 		return
@@ -622,6 +648,7 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "green") {
 			t.Fatalf("expected green slot for second deploy: %s", out)
 		}
+		assertActiveRelease(t, "green")
 	})
 	if t.Failed() {
 		return
@@ -636,12 +663,53 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "blue") {
 			t.Fatalf("expected rollback to blue: %s", out)
 		}
+		assertActiveRelease(t, "blue")
 
 		// Verify traffic actually switched through Caddy.
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
 		if !strings.Contains(healthOut, "ok") {
 			t.Fatalf("app not reachable through Caddy after rollback: %s", healthOut)
 		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("FailedRollbackPreservesActiveLink", func(t *testing.T) {
+		// Without a domain the test app's ask handler always returns 404.
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/internal/tls-ask", "--health-check-timeout", "1")
+		before := runOnServer(t, "stat -c %i "+activeLink)
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "rollback")
+		if !strings.Contains(stderr, "health check failed, rollback aborted") {
+			t.Fatal(stderr)
+		}
+		assertActiveRelease(t, "blue")
+		if after := runOnServer(t, "stat -c %i "+activeLink); after != before {
+			t.Fatal("failed rollback replaced slots/active")
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/health", "--health-check-timeout", "20")
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("ActiveLinkWarning", func(t *testing.T) {
+		// Block link replacement without affecting the services or Caddy.
+		runOnServer(t, "unlink "+activeLink+" && touch "+activeLink)
+		out, stderr, err := runVerna(t, "app", "--app", testAppName, "rollback")
+		const warning = "updating slots/active failed"
+		if err != nil || !strings.Contains(stderr, warning) || strings.Contains(out, warning) {
+			t.Fatalf("expected successful rollback with stderr warning: %v, stdout %q stderr %q", err, out, stderr)
+		}
+		out = runVernaOK(t, "app", "--app", testAppName, "status")
+		if !strings.Contains(out, "Active link: out of sync — not a symlink, expected green") {
+			t.Fatalf("expected drift after committed rollback: %s", out)
+		}
+		runOnServer(t, "unlink "+activeLink)
+		runVernaOK(t, "app", "--app", testAppName, "rollback")
+		assertActiveRelease(t, "blue")
 	})
 	if t.Failed() {
 		return
@@ -1131,12 +1199,16 @@ exec /usr/bin/caddy.default "$@"
 		if !strings.Contains(out, "will run on next deploy") {
 			t.Fatalf("status did not flag failed (unstamped) script as pending: %s", out)
 		}
+		beforeLink := runOnServer(t, "stat -c '%i %N' "+activeLink)
 		_, stderr = runVernaFail(t, "app", "--app", testAppName, "deploy",
 			"--caddy-handle-template-path", caddyTemplatePath,
 			testAppTarball,
 		)
 		if !strings.Contains(stderr, "setup script failed, deploy aborted") {
 			t.Fatalf("expected deploy abort on failing script, got: %s", stderr)
+		}
+		if after := runOnServer(t, "stat -c '%i %N' "+activeLink); after != beforeLink {
+			t.Fatalf("aborted deploy changed slots/active from %q to %q", beforeLink, after)
 		}
 		checkHealthy("after aborted deploy")
 
@@ -1364,17 +1436,27 @@ func testOnDemandTLS(t *testing.T) {
 			runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/verna_on_demand_tls_`+id+`)" = 404`)
 		}
 	}
-	out := app("init", "--domain", testDomain, "--exec-path", "testapp", "--on-demand-tls-ask", ask)
+	out := app("init", "--domain", "denied.example.com", "--exec-path", "testapp", "--on-demand-tls-ask", ask)
 	ports := regexp.MustCompile(`(?m)(?:Blue|Green) port:\s+(\d+)`).FindAllStringSubmatch(out, -1)
 	if len(ports) != 2 {
 		t.Fatal(out)
 	}
 	noTLS()
-	if got := app("status"); !strings.Contains(got, "pending first deployment") {
+	if got := app("status"); !strings.Contains(got, "pending first deployment") || strings.Contains(got, "Active link:") {
 		t.Fatal(got)
 	}
+	// A healthy process alone must not publish the first release.
+	_, probeErr := runVernaFail(t, "app", "--app", testAppName, "deploy",
+		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	if !strings.Contains(probeErr, "TLS ask must approve") {
+		t.Fatal(probeErr)
+	}
+	assertActiveRelease(t, "")
+	noTLS()
+	app("config", "set", "--domain", testDomain)
 	verify := func(slot int) {
 		t.Helper()
+		assertActiveRelease(t, []string{"blue", "green"}[slot])
 		port := ports[slot][1]
 		if got := runOnServer(t, "curl -sf "+endpoint); !strings.Contains(got, "127.0.0.1:"+port+ask) {
 			t.Fatal(got)

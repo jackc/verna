@@ -143,7 +143,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 		app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
 		if err := cfg.StateLock.WriteState(cfg.RootDir, cfg.State, cfg.Meta); err != nil {
-			fmt.Printf("  Warning: failed to write state after setup script: %v\n", err)
+			fmt.Fprintf(os.Stderr, "  Warning: failed to write state after setup script: %v\n", err)
 		}
 	}
 
@@ -210,23 +210,27 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, err
 	}
 
-	// Step 14: Stop and disable old slot (skip on first deploy). Traffic and
-	// its authoritative state are already committed at this point.
+	// Step 14: Publish the new slot only after traffic and state are committed.
+	if err := cfg.StateLock.EnsureActiveReleaseLink(cfg.RootDir, cfg.AppName, app); err != nil {
+		fmt.Fprintf(os.Stderr, "  Warning: traffic switched to %s, but updating slots/active failed: %v\n", targetSlot, err)
+	}
+
+	// Step 15: Stop and disable old slot (skip on first deploy).
 	if activeSlot != "" {
 		oldUnit := fmt.Sprintf("%s@%s.service", cfg.AppName, activeSlot)
 		fmt.Printf("  Stopping %s...\n", oldUnit)
 		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl stop %s", oldUnit)); err != nil {
-			fmt.Printf("  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
+			fmt.Fprintf(os.Stderr, "  Warning: failed to stop old slot %s: %v\n", oldUnit, err)
 		}
 		if _, err := cfg.Client.Run(fmt.Sprintf("systemctl disable %s", oldUnit)); err != nil {
-			fmt.Printf("  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
+			fmt.Fprintf(os.Stderr, "  Warning: failed to disable old slot %s: %v\n", oldUnit, err)
 		}
 	}
 
-	// Step 15: Prune old releases.
+	// Step 16: Prune old releases.
 	pruned, err := pruneReleases(cfg.Client, cfg.RootDir, cfg.AppName, app)
 	if err != nil {
-		fmt.Printf("  Warning: prune failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  Warning: prune failed: %v\n", err)
 	} else if pruned > 0 {
 		fmt.Printf("  Pruned %d old release(s)\n", pruned)
 	}

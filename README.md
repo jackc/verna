@@ -23,8 +23,9 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 9. Health check the new instance
 10. Switch Caddy's upstream to the new slot
 11. Atomically persist the new active-slot state
-12. Stop the old slot
-13. Prune old releases beyond retention limit
+12. Atomically point `slots/active` at the new slot
+13. Stop the old slot
+14. Prune old releases beyond retention limit
 
 If the health check fails, the old slot stays live — nothing changes. If the state write after a traffic switch fails, Verna restores the old route and stops the new target rather than reporting a successful deploy with stale state. Because the systemd unit is refreshed before the restart and health check, unit template improvements in new verna releases roll out with the same blue/green safety as the release itself; `verna app status` notes when an app's unit is pending such an update.
 
@@ -640,7 +641,7 @@ Service:    inactive
 verna --ssh-host myserver app --app myapp rollback
 ```
 
-Restarts the previous slot, health checks it, then switches Caddy back.
+Restarts the previous slot, checks its health, then switches Caddy back. Once Verna saves the new active slot, it updates [`slots/active`](#server-layout) and stops the old service.
 
 ### View logs
 
@@ -682,12 +683,32 @@ Stops services, removes the systemd unit (including any drop-in), Caddy route, a
         20260306T221500Z-f6e5d4c3b2a1/
           ...
       slots/
-        blue -> ../releases/20260307T120102Z-a1b2c3d4e5f6
-        green -> ../releases/20260306T221500Z-f6e5d4c3b2a1
+        active -> blue
+        blue -> /var/lib/verna/apps/myapp/releases/20260307T120102Z-a1b2c3d4e5f6
+        green -> /var/lib/verna/apps/myapp/releases/20260306T221500Z-f6e5d4c3b2a1
       shared/                        # persistent mutable data
 ```
 
-Releases are immutable. Slots are symlinks. Rollback is a symlink swap.
+Tools can use `/var/lib/verna/apps/myapp/slots/active` to reach the current
+release. The link appears on the first successful deploy. It points to
+`blue` or `green`, which in turn points to the release directory.
+
+The app's `active_slot` in `verna.json` is authoritative. Deploy and rollback
+replace the link atomically after Caddy and the state file both update
+successfully. If a health check, TLS probe, Caddy update, or state write
+fails, the link stays untouched.
+
+If the link update itself fails, Verna writes a warning to stderr and
+keeps the committed traffic switch. After the first deployment, `app status`
+reports a missing, broken, or incorrect link without changing it. For example,
+
+```text
+Active link: out of sync — points to green, expected blue
+```
+
+The next successful deploy or rollback recreates a missing or stale link,
+including for apps deployed with older clients. If a regular file or
+directory occupies `slots/active`, inspect and move it aside first.
 
 ## Server prerequisites
 
@@ -726,7 +747,7 @@ VERNA_ACTOR=production-release-pipeline \
 - **Auto-assigned port pairs** — ports allocated from a starting range during `app init`
 - **Caddy admin API** — atomic upstream switching without config file rewriting
 - **Pre-built tarballs** — build system produces `.tar.gz`; Verna uploads, unpacks, and validates
-- **Immutable releases** — rollback is a symlink swap + service restart
+- **Immutable releases** — rollback reuses the previous slot's release without uploading it again
 
 ## Testing
 
