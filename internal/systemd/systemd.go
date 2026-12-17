@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"text/template"
 
+	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/ssh"
 )
 
@@ -21,6 +23,15 @@ type UnitConfig struct {
 	ExecArgs  []string
 	MemoryMax string // MemoryMax= value (e.g. "512M", "80%"); empty omits the directive
 	CPUQuota  string // CPUQuota= value (e.g. "150%"); empty omits the directive
+}
+
+// AppUnitConfig supplies the same settings to status and reconciliation.
+func AppUnitConfig(rootDir, appName string, app *server.AppState) UnitConfig {
+	return UnitConfig{
+		AppName: appName, RootDir: rootDir, User: app.User, Group: app.Group,
+		ExecPath: app.ExecPath, ExecArgs: app.ExecArgs,
+		MemoryMax: app.MemoryMax, CPUQuota: app.CPUQuota,
+	}
 }
 
 // ExecStartValue renders the value of the ExecStart= directive. The executable
@@ -60,7 +71,11 @@ func escapeExecToken(s string) string {
 		case '\t':
 			b.WriteString(`\t`)
 		default:
-			b.WriteRune(r)
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, r)
+			} else {
+				b.WriteRune(r)
+			}
 		}
 	}
 	return b.String()
@@ -107,26 +122,7 @@ func ValidateResourceValue(v string) error {
 	return nil
 }
 
-var templateUnitTmpl = template.Must(template.New("unit").Parse(`[Unit]
-Description={{.AppName}} (%i)
-After=network.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=exec
-User={{.User}}
-Group={{.Group}}
-WorkingDirectory={{.RootDir}}/apps/{{.AppName}}/slots/%i
-EnvironmentFile={{.RootDir}}/apps/{{.AppName}}/slots/%i/.verna/env/runtime.env
-ExecStart={{.ExecStartValue}}
-Environment=VERNA_APP={{.AppName}}
-Environment=VERNA_SLOT=%i
-Restart=always
-RestartSec=2
-TimeoutStopSec=30
-SyslogIdentifier={{.AppName}}-%i
-
-# Resources
+const servicePolicy = `# Resources
 LimitNOFILE=65536
 TasksMax=4096
 {{- if .MemoryMax}}
@@ -160,7 +156,28 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 UMask=0077
-ReadWritePaths={{.RootDir}}/apps/{{.AppName}}/shared
+ReadWritePaths={{.RootDir}}/apps/{{.AppName}}/shared`
+
+var templateUnitTmpl = template.Must(template.New("unit").Parse(`[Unit]
+Description={{.AppName}} (%i)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User={{.User}}
+Group={{.Group}}
+WorkingDirectory={{.RootDir}}/apps/{{.AppName}}/slots/%i
+EnvironmentFile={{.RootDir}}/apps/{{.AppName}}/slots/%i/.verna/env/runtime.env
+ExecStart={{.ExecStartValue}}
+Environment=VERNA_APP={{.AppName}}
+Environment=VERNA_SLOT=%i
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+SyslogIdentifier={{.AppName}}-%i
+
+` + servicePolicy + `
 
 [Install]
 WantedBy=multi-user.target
@@ -298,8 +315,8 @@ var execDirectivePattern = regexp.MustCompile(`(?m)^(Exec[A-Za-z]+=)(.*)$`)
 // prefixExecIgnoreFailure adds the "-" ignore-failure prefix to every Exec*
 // directive in a unit or drop-in so `systemd-analyze verify` skips the
 // executable-existence check (the executable only exists once a release is
-// deployed). Verna-generated units never emit prefixes, but user drop-ins
-// may: an existing "-" is kept as-is (doubling it would be a parse error),
+// deployed). Job units and user drop-ins may already have prefixes.
+// An existing "-" is kept as-is (doubling it would be a parse error),
 // other prefixes (@:+!) get "-" added in front (prefix order is free per
 // systemd.service(5)), and an empty value — a list reset, valid in drop-ins —
 // is left untouched.
@@ -346,8 +363,17 @@ func prefixExecIgnoreFailure(content string) string {
 // included in verification, matching what systemd will actually load.
 func VerifyUnit(client *ssh.Client, unitFileName, unitContent, dropInContent string) error {
 	verifyName := strings.Replace(unitFileName, "@.", "@verify.", 1)
-	verifyContent := prefixExecIgnoreFailure(unitContent)
+	return verifyUnits(client, unitFileName, dropInContent, map[string]string{verifyName: unitContent})
+}
 
+type unitRemote interface {
+	Run(string) (string, error)
+	Upload(io.Reader, string) error
+}
+
+// Verify related units together so systemd loads the candidate service
+// when it resolves the timer's Unit= dependency.
+func verifyUnits(client unitRemote, unitFileName, dropInContent string, units map[string]string) error {
 	dir, err := client.Run("mktemp -d /tmp/verna-verify-XXXXXX")
 	if err != nil {
 		return fmt.Errorf("creating temp dir for unit verification: %w", err)
@@ -355,9 +381,13 @@ func VerifyUnit(client *ssh.Client, unitFileName, unitContent, dropInContent str
 	dir = strings.TrimSpace(dir)
 	defer client.Run(fmt.Sprintf("rm -rf %q", dir))
 
-	verifyPath := dir + "/" + verifyName
-	if err := client.Upload(strings.NewReader(verifyContent), verifyPath); err != nil {
-		return fmt.Errorf("writing unit for verification: %w", err)
+	var paths []string
+	for name, content := range units {
+		path := dir + "/" + name
+		if err := client.Upload(strings.NewReader(prefixExecIgnoreFailure(content)), path); err != nil {
+			return fmt.Errorf("writing unit for verification: %w", err)
+		}
+		paths = append(paths, fmt.Sprintf("%q", path))
 	}
 
 	if dropInContent != "" {
@@ -371,7 +401,7 @@ func VerifyUnit(client *ssh.Client, unitFileName, unitContent, dropInContent str
 		}
 	}
 
-	output, err := client.Run(fmt.Sprintf("systemd-analyze verify %q 2>&1", verifyPath))
+	output, err := client.Run("systemd-analyze verify " + strings.Join(paths, " ") + " 2>&1")
 	if err != nil {
 		return fmt.Errorf("unit %s (with drop-in, if any) failed systemd-analyze verify: %w\n%s", unitFileName, err, strings.TrimSpace(output))
 	}

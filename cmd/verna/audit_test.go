@@ -513,6 +513,9 @@ func TestMutatingCommandAuditCoverage(t *testing.T) {
 		"verna app env set":           "app.env.set",
 		"verna app env unset":         "app.env.unset",
 		"verna app setup run":         "app.setup.run",
+		"verna app timer set":         "app.timer.set",
+		"verna app timer run":         "app.timer.run",
+		"verna app timer unset":       "app.timer.unset",
 		"verna app deploy":            "app.deploy",
 		"verna app rollback":          "app.rollback",
 	}

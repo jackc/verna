@@ -52,6 +52,27 @@ passthrough and always matches journald's trusted `_UID=0` metadata.
 ### Blue/green slots
 Each app has two slots (blue/green) with auto-assigned ports. Slots are symlinks under `/var/lib/verna/apps/<app>/slots/` pointing to immutable release directories under `releases/`. The relative `slots/active` symlink points to `blue` or `green` after the first successful deployment. Always select slots from `active_slot` in `verna.json`. The read-only `app status` command uses `ActiveReleaseLinkDrift` to flag mismatches. Use `StateLock.EnsureActiveReleaseLink` to repair the link from committed state under the state lock.
 
+### Scheduled jobs
+`app timer set` verifies a service and timer together, repairs the active
+link under the state lock, and saves ownership before activation. A timer
+is named `verna-<app>.<job>.timer` and triggers the matching oneshot service.
+Both scheduled and manual starts use the same service. The job launcher
+checks the first line of `runtime.env` against the inherited PORT to catch a
+slot switch during startup. Keep PORT first. Job arguments are literal and
+are fingerprinted in audit events.
+
+Status and deploy compare rendered job service hashes with the installed
+files separately from the web unit hash. Deploy and resource changes
+refresh stale job services without restarting timers. Reject deploys
+missing a configured executable before slot reuse. Rollback warns so a
+new job cannot block web recovery. Remove timers before Caddy cleanup
+and reset failed units individually.
+
+When an app has timers, `active_slot` uses an object with a `name` field
+so older clients cannot discard timers or reuse a stale active link.
+Before reusing a slot, deploy must repair the active link or fail. Rollback
+restores the recorded target if a failed deploy changed its slot symlink.
+
 ### Artifact tarball
 The deploy command takes a pre-built `.tar.gz` file as its argument. The build system (goreleaser, Makefile, CI script, etc.) is responsible for producing the tarball. Verna uploads it to the server and unpacks it. The executable path is configured as an app-level setting (`--exec-path` on `app init`/`app config set`) and is a relative path within the tarball. After unpacking, Verna validates that the executable exists and is executable on the server.
 
@@ -114,7 +135,7 @@ Value quoting in `internal/server/env.go` targets systemd's env-file parser, whi
 Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`,
 `server audit`, `server caddy {status,sync,install,adopt,upgrade,rollback}`,
 `app init`, `app list`, `app config {list,get,set}`, `app env
-{list,get,set,unset}`, `app setup run`, `deploy`, `status`, `rollback`, and
+{list,get,set,unset}`, `app setup run`, `app timer {set,list,run,unset}`, `deploy`, `status`, `rollback`, and
 `logs`.
 
 ## Key Design Constraints

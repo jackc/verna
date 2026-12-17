@@ -51,18 +51,16 @@ func newStatusCmd() *cobra.Command {
 			// app whose stored unit hash doesn't match what this verna version
 			// would render (template changed, or the app predates hash
 			// stamping).
-			renderedHash, err := systemd.TemplateUnitHash(systemd.UnitConfig{
-				AppName:   appName,
-				User:      app.User,
-				Group:     app.Group,
-				RootDir:   defaultRootDir,
-				ExecPath:  app.ExecPath,
-				ExecArgs:  app.ExecArgs,
-				MemoryMax: app.MemoryMax,
-				CPUQuota:  app.CPUQuota,
-			})
+			unitCfg := systemd.AppUnitConfig(defaultRootDir, appName, app)
+			renderedHash, err := systemd.TemplateUnitHash(unitCfg)
 			if err == nil && renderedHash != app.UnitContentHash {
 				fmt.Println("Unit:       out of date — will update on next deploy")
+			}
+
+			if names, err := systemd.OutdatedJobServiceNames(client, unitCfg, app.Timers); err != nil {
+				fmt.Printf("Jobs:       unable to check services: %v\n", err)
+			} else if len(names) > 0 {
+				fmt.Printf("Jobs:       out of date — will update on next deploy: %s\n", strings.Join(names, ", "))
 			}
 
 			// The drop-in is written by `app config set --systemd-dropin-path`

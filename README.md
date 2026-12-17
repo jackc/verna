@@ -12,10 +12,10 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 
 ### Deploy sequence
 
-1. Determine the inactive slot
+1. Determine the inactive slot and repair `slots/active` for apps with scheduled jobs
 2. Upload the tarball artifact
 3. Unpack into an immutable release directory
-4. Validate the executable exists and is executable
+4. Check that the app and all scheduled job executables exist and can be executed
 5. Update the slot's symlink to the new release
 6. Update the app's systemd unit if this verna version generates it differently (e.g. after a verna upgrade)
 7. Run the app's setup script if its content changed since its last successful run
@@ -599,6 +599,78 @@ Environment variables are stored in `verna.json` and written to each slot's `.ve
 
 An argument without an `=` is a **bare key**: its value is read from stdin rather than the command line, keeping secrets out of your shell history and out of the process table. If stdin is a terminal, verna prompts for the value with echo disabled; otherwise it reads stdin to EOF, stripping one trailing newline. Only one bare key is allowed per invocation when stdin is not a terminal, since a pipe carries no delimiter between values. An empty stdin is an error rather than an empty value, so a bare key in a script with nothing piped in cannot silently wipe a secret; use `KEY=` (with the `=`) to set the empty string.
 
+### Scheduled jobs
+
+Use `app timer` to run a command from the active release. For example, if
+your artifact contains `bin/myapp` with a `cleanup` subcommand, schedule it
+daily at 02:00 UTC with up to five minutes of random delay.
+
+```sh
+export VERNA_SSH_HOST=myserver VERNA_APP=myapp
+verna app timer set --name cleanup --on-calendar '*-*-* 02:00:00 UTC' \
+  --randomized-delay 5min -- bin/myapp cleanup --older-than 30d
+verna app timer list
+verna app timer run cleanup
+verna app timer unset cleanup
+```
+
+- **Set** creates or replaces the entire job. Use lowercase letters, digits
+  and hyphens in the name, starting with a letter and ending with a letter
+  or digit. The server validates systemd calendar expressions and optional
+  delay durations. Times default to the server's time zone. Verna verifies
+  both units before saving, then enables and starts the persistent timer.
+  If installation or activation fails after saving, repeat `timer set` or
+  remove the job with `timer unset`.
+- **List** shows the configured schedule, delay, systemd state and next
+  and last timer trigger times. A trigger does not imply successful
+  completion. Manual starts do not count as timer triggers.
+- **Run** starts the same oneshot service immediately and waits for its
+  result while holding Verna's server state lock. If systemd cannot load
+  the service after a partial installation, repeat `timer set` with the
+  schedule and command. Each job has one service,
+  so concurrent starts cannot run two copies. Automatic runs do not take
+  the state lock. Inspect output on the server with
+  `journalctl -u verna-myapp.cleanup.service`.
+- **Unset** stops the timer and any running job, removes both units and
+  clears the persistent timer timestamp and failed-unit state. App deletion
+  does this for every job.
+
+After `--`, pass a release-relative executable and literal arguments.
+Keep secrets in the app environment. Command arguments appear in state
+and systemd unit files. The `app.timer.set` audit event records only a
+count and fingerprint for the command. The other audited actions are
+`app.timer.run` and `app.timer.unset`.
+
+Jobs use the app user, group, sandbox, memory and CPU limits. The web
+service's custom drop-in applies only to the web service. Jobs start in
+`slots/active` with `VERNA_APP` and the active release's
+`.verna/env/runtime.env`, including `PORT`. They should leave that port
+to the web app. Write persistent output under the app's `shared/` directory.
+
+Deploy rejects a release missing any configured job executable before
+replacing the inactive slot. Remove or update an obsolete job first.
+Rollback warns if a previous release lacks an executable so an emergency
+rollback can still proceed. Check affected jobs after rolling back.
+
+`app status` flags missing or outdated job service files. Deploy checks
+them independently of the web service and replaces only changed or missing
+services, without restarting timers or interrupting running jobs.
+
+Before the first deploy, Verna warns and scheduled activations are skipped.
+Once deployed, `timer set` and `timer run` repair the active link and check
+the executable. Deploy and rollback publish the new release after commit.
+If a switch occurs between reading the environment and entering the working
+directory, the job fails on a slot port mismatch. An already running job
+can continue across a deploy. Allow enough release retention for long jobs
+that still need files from their starting release. Systemd's `Persistent=true`
+can trigger one catch-up run after downtime.
+
+**Upgrade every client that accesses the server before adding a timer.**
+While an app has timers, its `active_slot` in `verna.json` is an object
+such as `{"name":"blue"}`. Older clients reject the file, which protects
+the schedules and prevents unsafe slot reuse. Removing the last timer on
+the app restores the string representation.
+
 ### Deploy
 
 ```sh
@@ -665,7 +737,12 @@ verna --ssh-host myserver app --app myapp logs -- --grep "panic" --priority err
 verna --ssh-host myserver app --app myapp delete
 ```
 
-Stops services, removes the systemd unit (including any drop-in), Caddy route, app directory, and state entry. Prompts for confirmation (use `--yes` to skip).
+Stops the app and its jobs, removes the timers, service units, app drop-in,
+Caddy route, app directory, and state entry. Prompts for confirmation
+(use `--yes` to skip). Timer cleanup happens before route removal. If
+timer cleanup fails, the route stays in place. If deletion stops during
+timer cleanup or Caddy refuses on-demand TLS removal, Verna attempts to
+restore previously active timers it already removed.
 
 ## Server layout
 
@@ -696,10 +773,14 @@ release. The link appears on the first successful deploy. It points to
 The app's `active_slot` in `verna.json` is authoritative. Deploy and rollback
 replace the link atomically after Caddy and the state file both update
 successfully. If a health check, TLS probe, Caddy update, or state write
-fails, the link stays untouched.
+fails, the new release is never published. For apps with jobs, deploy
+first repairs a stale link from committed state before reusing the inactive
+slot. If that repair fails, deploy stops. Rollback also restores the target
+slot's recorded release if a failed deploy left a different build there.
 
 If the link update itself fails, Verna writes a warning to stderr and
-keeps the committed traffic switch. After the first deployment, `app status`
+keeps the committed traffic switch. Scheduled jobs may still use the previous
+release until the link is repaired. After the first deployment, `app status`
 reports a missing, broken, or incorrect link without changing it. For example,
 
 ```text
@@ -763,7 +844,7 @@ issuer and loopback listeners, run
 
 ### Integration tests
 
-Integration tests connect to a real server over SSH and exercise the full verna workflow: server init, Caddy install, app lifecycle, deploy, rollback, and cleanup. The test server must be a **fresh Ubuntu 24.04** machine — the tests install Caddy, create systemd units, and manage system users.
+Integration tests connect to a real server over SSH and exercise the full verna workflow: server init, Caddy install, app lifecycle, scheduled jobs across deploy and rollback, and cleanup. The test server must be a **fresh Ubuntu 24.04** machine — the tests install Caddy, create systemd units, and manage system users.
 
 #### Test server setup
 

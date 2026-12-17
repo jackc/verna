@@ -1,8 +1,8 @@
 # Verna roadmap
 
-**Next feature — scheduled jobs.** The active release pointer is in place.
-The deploy hook, readiness and watchdog settings, and maintenance work can
-proceed independently. The sections below give the suggested implementation
+**Next feature — deploy hook.** The active release pointer and scheduled
+jobs are in place. Readiness and watchdog settings and maintenance work
+can proceed independently. The sections below give the suggested implementation
 order. See the [README](README.md) for current usage.
 
 ## Release status
@@ -53,65 +53,53 @@ on ports 80 and 443.
 [Deploy](internal/deploy/deploy.go) and [rollback](cmd/verna/rollback.go)
 atomically publish [`slots/active`](README.md#server-layout) as a relative
 link to `blue` or `green` only after `CommitAppSwitch` succeeds. The link
-is absent before the first successful deployment. Failed switches leave
-it untouched. A link update failure warns on stderr without undoing the
+is absent before the first successful deployment. Failed switches never
+publish the target slot. A link update failure warns on stderr without undoing the
 switch. After the first deploy, `app status` reports link drift read-only.
 [`StateLock.EnsureActiveReleaseLink`](internal/server/active_release.go)
 also repairs missing or incorrect links from the authoritative
 `active_slot` in `verna.json` without a redeploy.
 
-### Outstanding verification
+#### 2. Scheduled jobs (complete)
 
-Local tests passed with the race detector, including the live Caddy 2.11.7
-test using a local issuer. The full SSH lifecycle remains unverified on
-Ubuntu. Run [the integration suite](README.md#integration-tests) on a
-disposable Ubuntu 24.04 host. Check the active link on first and subsequent
-deploys, rollback, failed rollback, and drift reporting. `TestFullLifecycle/OnDemandTLS`
-also covers a rejected first deployment, switching slots, rollback, rejected
-mixed configuration changes, sync repair, disable/re-enable, and deletion.
-Without `VERNA_TEST_SSH_HOST` the suite skips the remote lifecycle.
+[`app timer set/list/run/unset`](README.md#scheduled-jobs) manage one
+persistent systemd timer and one oneshot service per job. Verna verifies
+the pair before saving configuration and enabling the timer. The service
+uses the app sandbox, resource limits and active slot's environment.
+Status reports job service drift. Deploy and resource limit changes
+refresh missing or outdated services without restarting timers. Deploy
+checks all configured executables before slot reuse. Manual runs use the
+same service as timed activations. Unset and app deletion stop and remove
+both units and clear persistent timestamps and failed-unit state.
+
+- Timer setup and manual runs repair `slots/active` from committed state.
+  Deploy repairs it before reusing a slot for apps with jobs. Rollback
+  checks the slot against the recorded release after failed deployments.
+- The job starts relative to the working directory selected through
+  `slots/active` and refuses to run if the slot port changed between
+  loading the environment and changing directories.
+- Upgrade all clients before adding timers. Apps with timers store
+  `active_slot` as an object so older clients cannot discard jobs or
+  bypass the slot repair step.
+- The [SSH suite](README.md#integration-tests) checks pre-deploy setup,
+  missing and stale link repair, invalid schedules, job execution across
+  deploy, failed deploy and rollback, resource changes, and cleanup.
+
+### Verification
+
+The full SSH lifecycle passed on a disposable Ubuntu 24.04 VM with
+systemd 255 and Caddy 2.11.9. After further timer changes, the focused
+Ubuntu suite passed again, including independent job service updates,
+missing executables, an interrupted installation, failed-unit cleanup
+and deletion failures during timer and on-demand TLS removal. A separate
+calendar test confirmed automatic execution and removal. Local tests passed with the race detector and
+live Caddy, and `go vet ./...` passed.
 
 ## Planned work
 
 For new mutating commands, follow the existing state-locking, revision,
 and audit conventions. Keep secrets and raw executable arguments out of
 audit records. Document new commands and cover their failure paths.
-
-### 2. Scheduled jobs
-
-Run commands from the active release using systemd timers. The proposed
-CLI is shown below.
-
-```text
-verna app timer set --name <name> --on-calendar <expr> \
-  [--randomized-delay <duration>] -- <exec-path> [args...]
-verna app timer list
-verna app timer run <name>
-verna app timer unset <name>
-```
-
-- Store each job's name, calendar expression, executable path, arguments,
-  and optional randomized delay in the app's state. Validate these inputs
-  and the generated units before installation.
-- In `timer set`, call `StateLock.EnsureActiveReleaseLink` before enabling
-  the timer so existing apps can adopt jobs without redeploying. Test
-  repair of both missing and incorrect links.
-- Prevent scheduled jobs from running an uncommitted release if the link
-  goes stale and a later deploy reuses the inactive slot.
-- Generate a oneshot service and timer per job. Resolve the working
-  directory, executable, and `.verna/env/runtime.env` through `slots/active`.
-  Reuse the app unit's user, sandbox, and resource settings through shared
-  [systemd helpers](internal/systemd/systemd.go).
-- Set `Persistent=true` and start the timer when enabling it. Keep one
-  service instance per job to prevent overlapping timer activations.
-  Warn if the first deployment has yet to create the active link and
-  runtime environment.
-- Show the configured schedule and systemd's next and last run times in
-  `timer list`. Use `timer run` to trigger the service immediately.
-- Disable and remove both units on `timer unset`. Remove all of the app's
-  timers and job services on `app delete`.
-- Test state and unit generation. In the integration suite, run a job
-  before and after a deploy and verify which release each run used.
 
 ### 3. Deploy hook
 

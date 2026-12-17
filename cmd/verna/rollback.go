@@ -66,6 +66,18 @@ func newRollbackCmd() *cobra.Command {
 
 			fmt.Printf("Rolling back %s: %s -> %s (release %s)...\n", appName, app.ActiveSlot, targetSlot, target.Release)
 
+			if err := stateLock.PrepareRollbackSlot(defaultRootDir, appName, app, targetSlot); err != nil {
+				return fmt.Errorf("preparing rollback slot: %w", err)
+			}
+
+			// A job may have been added since the previous release. Warn
+			// without preventing an emergency rollback of the web service.
+			if len(app.Timers) > 0 {
+				if err := server.CheckReleaseExecutables(client, appDir+"/slots/"+targetSlot, app); err != nil {
+					fmt.Fprintf(os.Stderr, "  Warning: checking rollback executables: %v\n", err)
+				}
+			}
+
 			// Write runtime.env for the target slot.
 			fmt.Println("  Writing runtime.env...")
 			if err := server.WriteRuntimeEnv(client, defaultRootDir, appName, targetSlot, target.Port, app.Env); err != nil {

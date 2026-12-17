@@ -220,16 +220,7 @@ func newConfigSetCmd() *cobra.Command {
 				// resource limits, or the user drop-in changed. A failed
 				// verification aborts before anything is installed or saved.
 				if needSystemdUpdate || needDropInUpdate {
-					unitCfg := systemd.UnitConfig{
-						AppName:   appName,
-						User:      app.User,
-						Group:     app.Group,
-						RootDir:   defaultRootDir,
-						ExecPath:  app.ExecPath,
-						ExecArgs:  app.ExecArgs,
-						MemoryMax: app.MemoryMax,
-						CPUQuota:  app.CPUQuota,
-					}
+					unitCfg := systemd.AppUnitConfig(defaultRootDir, appName, app)
 
 					if needSystemdUpdate {
 						fmt.Println("Regenerating systemd unit...")
@@ -238,6 +229,11 @@ func newConfigSetCmd() *cobra.Command {
 							return err
 						}
 						app.UnitContentHash = unitHash
+						if flags.Changed("memory-max") || flags.Changed("cpu-quota") {
+							if err := systemd.RefreshJobServices(client, unitCfg, app.Timers); err != nil {
+								return fmt.Errorf("updating scheduled jobs: %w", err)
+							}
+						}
 					}
 
 					if needDropInUpdate {

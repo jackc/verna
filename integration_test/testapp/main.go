@@ -5,10 +5,34 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--record-job" {
+		if len(os.Args) != 3 {
+			fmt.Fprintln(os.Stderr, "--record-job requires one argument")
+			os.Exit(2)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			panic(err)
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			panic(err)
+		}
+		cwd, err = filepath.EvalSymlinks(cwd)
+		if err != nil {
+			panic(err)
+		}
+		data := fmt.Sprintf("%s\n%s\nPORT=%s\n%s\n%s\n", exe, cwd, os.Getenv("PORT"), os.Getenv("FOO"), os.Args[2])
+		if err := os.WriteFile("../../shared/job", []byte(data), 0600); err != nil {
+			panic(err)
+		}
+		return
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"

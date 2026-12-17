@@ -83,7 +83,15 @@ type CaddyServerBootstrap struct {
 	Listen []string `json:"listen"`
 }
 
+type Timer struct {
+	OnCalendar      string   `json:"on_calendar"`
+	RandomizedDelay string   `json:"randomized_delay,omitempty"`
+	ExecPath        string   `json:"exec_path"`
+	ExecArgs        []string `json:"exec_args,omitempty"`
+}
+
 type AppState struct {
+	Timers             map[string]Timer     `json:"timers,omitempty"`
 	OnDemandTLSAsk     string               `json:"on_demand_tls_ask,omitempty"`
 	Domains            []string             `json:"domains"`
 	ExecPath           string               `json:"exec_path"`
@@ -122,23 +130,40 @@ type requiredDomains struct {
 // appFields avoids calling the JSON methods recursively.
 type appFields AppState
 
+// Clients that expect a string would silently drop timers on their next
+// write and could reuse a slot still referenced by a job. Require a
+// timer-aware client until the last timer is removed.
+type scheduledSlot struct {
+	Name *string `json:"name"`
+}
+
 func (a AppState) MarshalJSON() ([]byte, error) {
-	if a.OnDemandTLSAsk == "" {
+	if a.OnDemandTLSAsk == "" && len(a.Timers) == 0 {
 		return json.Marshal(appFields(a))
 	}
-	if len(a.Domains) == 0 {
-		return nil, fmt.Errorf("on-demand TLS requires at least one domain")
+	var domains any = a.Domains
+	if a.OnDemandTLSAsk != "" {
+		if len(a.Domains) == 0 {
+			return nil, fmt.Errorf("on-demand TLS requires at least one domain")
+		}
+		domains = requiredDomains{Required: a.Domains}
+	}
+	var slot any = a.ActiveSlot
+	if len(a.Timers) != 0 {
+		slot = scheduledSlot{Name: &a.ActiveSlot}
 	}
 	return json.Marshal(struct {
 		appFields
-		Domains requiredDomains `json:"domains"`
-	}{appFields(a), requiredDomains{Required: a.Domains}})
+		Domains    any `json:"domains"`
+		ActiveSlot any `json:"active_slot"`
+	}{appFields(a), domains, slot})
 }
 
 func (a *AppState) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		appFields
-		Domains json.RawMessage `json:"domains"`
+		Domains    json.RawMessage `json:"domains"`
+		ActiveSlot json.RawMessage `json:"active_slot"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -156,6 +181,20 @@ func (a *AppState) UnmarshalJSON(data []byte) error {
 		// Also read the original array form written by pre-release clients.
 		if err := json.Unmarshal(wire.Domains, &wire.appFields.Domains); err != nil {
 			return fmt.Errorf("decoding domains: %w", err)
+		}
+	}
+	if len(wire.ActiveSlot) > 0 && wire.ActiveSlot[0] == '{' {
+		var slot scheduledSlot
+		if err := json.Unmarshal(wire.ActiveSlot, &slot); err != nil {
+			return err
+		}
+		if len(wire.Timers) == 0 || slot.Name == nil {
+			return fmt.Errorf("scheduled active slot requires timers and a slot name")
+		}
+		wire.appFields.ActiveSlot = *slot.Name
+	} else if len(wire.ActiveSlot) > 0 {
+		if err := json.Unmarshal(wire.ActiveSlot, &wire.appFields.ActiveSlot); err != nil {
+			return fmt.Errorf("decoding active slot: %w", err)
 		}
 	}
 	*a = AppState(wire.appFields)

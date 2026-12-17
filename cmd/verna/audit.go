@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/verna/internal/audit"
 	"github.com/jackc/verna/internal/server"
 	"github.com/jackc/verna/internal/ssh"
+	"github.com/jackc/verna/internal/systemd"
 	"github.com/spf13/cobra"
 )
 
@@ -361,6 +362,17 @@ func requestedAuditDetails(cmd *cobra.Command, args []string, action string) map
 		}
 		sort.Strings(changed)
 		details["changed_fields"] = changed
+	case "app.timer.set", "app.timer.run", "app.timer.unset":
+		var name string
+		if action == "app.timer.set" {
+			name, _ = cmd.Flags().GetString("name")
+			details["command"] = sliceFingerprint(args)
+		} else if len(args) == 1 {
+			name = args[0]
+		}
+		if _, err := systemd.TimerBase(flagApp, name); err == nil {
+			details["timer"] = name
+		}
 	case "app.env.set":
 		addRequestedEnvKeys(details, args, true)
 	case "app.env.unset":

@@ -89,6 +89,7 @@ func newRootCmd() *cobra.Command {
 	setupCmd := newSetupCmd()
 	setupCmd.AddCommand(newSetupRunCmd())
 	appCmd.AddCommand(setupCmd)
+	appCmd.AddCommand(newTimerCmd())
 
 	appCmd.AddCommand(newDeployCmd())
 	appCmd.AddCommand(newStatusCmd())

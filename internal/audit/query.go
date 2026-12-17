@@ -40,6 +40,9 @@ var (
 		"app.env.set":           {},
 		"app.env.unset":         {},
 		"app.setup.run":         {},
+		"app.timer.set":         {},
+		"app.timer.run":         {},
+		"app.timer.unset":       {},
 		"app.deploy":            {},
 		"app.rollback":          {},
 	}

@@ -50,6 +50,7 @@ const (
 	testAppName  = "verna-itest"
 	testDomain   = "verna-itest.example.com"
 	vernaRootDir = "/var/lib/verna"
+	jobBase      = "verna-" + testAppName + ".record"
 	activeLink   = vernaRootDir + "/apps/" + testAppName + "/slots/active"
 )
 
@@ -308,6 +309,9 @@ func cleanupServer() {
 	defer client.Close()
 
 	// Stop and disable test app systemd units.
+	client.Run("systemctl disable --now " + jobBase + ".timer")
+	client.Run("systemctl stop " + jobBase + ".service")
+	client.Run("rm -f /etc/systemd/system/" + jobBase + ".timer /etc/systemd/system/" + jobBase + ".service /var/lib/systemd/timers/stamp-" + jobBase + ".timer")
 	client.Run(fmt.Sprintf("systemctl stop %s@blue.service %s@green.service 2>/dev/null", testAppName, testAppName))
 	client.Run(fmt.Sprintf("systemctl disable %s@blue.service %s@green.service 2>/dev/null", testAppName, testAppName))
 
@@ -566,6 +570,40 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	const literal = `--literal=$PORT %i ""; $(false)`
+	setTimer := []string{"app", "--app", testAppName, "timer", "set", "--name", "record", "--on-calendar", "daily",
+		"--randomized-delay", "5min", "--", "testapp", "--record-job", literal}
+	runJob := func(t *testing.T) string {
+		t.Helper()
+		runVernaOK(t, "app", "--app", testAppName, "timer", "run", "record")
+		dir := strings.TrimSpace(runOnServer(t, "readlink -f "+activeLink))
+		port := runOnServer(t, "head -n 1 "+activeLink+"/.verna/env/runtime.env")
+		want := dir + "/testapp\n" + dir + "\n" + port + "bar\n" + literal + "\n"
+		if got := runOnServer(t, "cat "+vernaRootDir+"/apps/"+testAppName+"/shared/job"); got != want {
+			t.Fatalf("job recorded %q, want %q", got, want)
+		}
+		return dir
+	}
+	t.Run("TimerBeforeFirstDeploy", func(t *testing.T) {
+		runVernaOK(t, "app", "--app", testAppName, "timer", "set", "--name", "record", "--on-calendar", "daily", "--", "missing job")
+		_, failure := runVernaFail(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+		if !strings.Contains(failure, "timer record executable missing job") {
+			t.Fatal(failure)
+		}
+		runOnServer(t, "test ! -L "+vernaRootDir+"/apps/"+testAppName+"/slots/blue")
+		_, stderr, err := runVerna(t, setTimer...)
+		if err != nil || !strings.Contains(stderr, "first successful deploy") {
+			t.Fatalf("setting pre-deploy timer: %v, %s", err, stderr)
+		}
+		runVernaFail(t, "app", "--app", testAppName, "timer", "run", "record")
+		assertActiveRelease(t, "")
+		runOnServer(t, "systemctl is-enabled --quiet "+jobBase+".timer && systemctl is-active --quiet "+jobBase+".timer")
+	})
+	if t.Failed() {
+		return
+	}
+
 	// DeployFirst
 	t.Run("DeployFirst", func(t *testing.T) {
 		out := runVernaOK(t, "app", "--app", testAppName, "deploy",
@@ -624,7 +662,7 @@ func TestFullLifecycle(t *testing.T) {
 			t.Fatalf("unexpected active link warning: %s", out)
 		}
 		// Simulate an app deployed before slots/active existed. Status must
-		// leave it missing for the next deploy to repair.
+		// leave it missing for timer set to repair.
 		runOnServer(t, "unlink "+activeLink)
 		out = runVernaOK(t, "app", "--app", testAppName, "status")
 		if !strings.Contains(out, "Active link: out of sync — missing, expected blue") {
@@ -636,8 +674,72 @@ func TestFullLifecycle(t *testing.T) {
 		return
 	}
 
+	var firstRelease string
+	t.Run("TimerFirstRelease", func(t *testing.T) {
+		runVernaOK(t, setTimer...)
+		assertActiveRelease(t, "blue")
+		runOnServer(t, "ln -sfn green "+activeLink)
+		runVernaOK(t, setTimer...)
+		assertActiveRelease(t, "blue")
+		runVernaFail(t, "app", "--app", testAppName, "timer", "set", "--name", "record", "--on-calendar", "broken", "--", "testapp")
+		runVernaFail(t, "app", "--app", testAppName, "timer", "set", "--name", "record", "--on-calendar", "daily", "--randomized-delay", "broken", "--", "testapp")
+		runVernaFail(t, "app", "--app", testAppName, "timer", "set", "--name", "record", "--on-calendar", "weekly", "--", "missing")
+		out := runVernaOK(t, "app", "--app", testAppName, "timer", "list")
+		if !regexp.MustCompile(`[0-9]{4}-[0-9]{2}-[0-9]{2}`).MatchString(out) {
+			t.Fatalf("expected a next trigger time in timer list: %s", out)
+		}
+		for _, want := range []string{"record", "daily", "5min", "active", "NEXT", "LAST"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in timer list: %s", want, out)
+			}
+		}
+		// Simulate a lost connection after saving the timer but before
+		// publishing the units.
+		runOnServer(t, "systemctl disable --now "+jobBase+".timer && rm /etc/systemd/system/"+jobBase+".{timer,service} && systemctl daemon-reload")
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "timer", "run", "record")
+		if !strings.Contains(stderr, "timer set") || strings.Contains(stderr, "journalctl") {
+			t.Fatalf("unexpected missing job error: %s", stderr)
+		}
+		runVernaOK(t, setTimer...)
+		firstRelease = runJob(t)
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("TimerStaleLinkOnFailedDeploy", func(t *testing.T) {
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/internal/tls-ask", "--health-check-timeout", "1")
+		runOnServer(t, "ln -sfn green "+activeLink)
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "deploy",
+			"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+		if !strings.Contains(stderr, "health check failed") {
+			t.Fatal(stderr)
+		}
+		// Check before timer run has a chance to repair the link.
+		assertActiveRelease(t, "blue")
+		if runJob(t) != firstRelease {
+			t.Fatal("job ran a failed deployment")
+		}
+		runVernaOK(t, "app", "--app", testAppName, "config", "set",
+			"--health-check-path", "/health", "--health-check-timeout", "20")
+	})
+	if t.Failed() {
+		return
+	}
+
 	// DeploySecond — should go to green
 	t.Run("DeploySecond", func(t *testing.T) {
+		// Only the job template is stale. Repair it without rewriting or
+		// restarting the timer, even though the web unit hash still matches.
+		const service = "/etc/systemd/system/" + jobBase + ".service"
+		const timer = "/etc/systemd/system/" + jobBase + ".timer"
+		const snapshot = "sha256sum " + service + " && stat -c %i " + timer + " && systemctl show -p InvocationID " + jobBase + ".timer"
+		before := runOnServer(t, snapshot)
+		runOnServer(t, "sed -i '/^ProtectSystem=/d' "+service)
+		if out := runVernaOK(t, "app", "--app", testAppName, "status"); !strings.Contains(out, jobBase+".service") {
+			t.Fatalf("missing service drift: %s", out)
+		}
 		out := runVernaOK(t, "app", "--app", testAppName, "deploy",
 			"--caddy-handle-template-path", caddyTemplatePath,
 			testAppTarball,
@@ -648,7 +750,16 @@ func TestFullLifecycle(t *testing.T) {
 		if !strings.Contains(out, "green") {
 			t.Fatalf("expected green slot for second deploy: %s", out)
 		}
+		if after := runOnServer(t, snapshot); after != before {
+			t.Fatalf("job not repaired or schedule reset: before %q after %q", before, after)
+		}
+		if out := runVernaOK(t, "app", "--app", testAppName, "status"); strings.Contains(out, jobBase+".service") {
+			t.Fatalf("job still stale after deploy: %s", out)
+		}
 		assertActiveRelease(t, "green")
+		if runJob(t) == firstRelease {
+			t.Fatal("job still ran the first release")
+		}
 	})
 	if t.Failed() {
 		return
@@ -665,6 +776,9 @@ func TestFullLifecycle(t *testing.T) {
 		}
 		assertActiveRelease(t, "blue")
 
+		if runJob(t) != firstRelease {
+			t.Fatal("job did not follow rollback")
+		}
 		// Verify traffic actually switched through Caddy.
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))
 		if !strings.Contains(healthOut, "ok") {
@@ -945,6 +1059,7 @@ exec /usr/bin/caddy.default "$@"
 		if !strings.Contains(out, "MemoryMax=536870912") {
 			t.Fatalf("MemoryMax not in effect: %s", out)
 		}
+		runOnServer(t, "systemctl show -p MemoryMax --value "+jobBase+".service | grep -x 536870912")
 		// 150% of one CPU = 1.5s/s; formatting varies by systemd version
 		// ("1.5s" vs "1.500000s").
 		if !regexp.MustCompile(`CPUQuotaPerSecUSec=1\.5(00000)?s`).MatchString(out) {
@@ -1407,12 +1522,34 @@ exec /usr/bin/caddy.default "$@"
 	}
 
 	// AppDelete
+	checkJobRemoved := func(t *testing.T) {
+		t.Helper()
+		if failed := runOnServer(t, "systemctl list-units --failed --no-legend "+jobBase+".service "+jobBase+".timer"); strings.TrimSpace(failed) != "" {
+			t.Fatalf("left failed job units: %s", failed)
+		}
+		runOnServer(t, "test ! -e /etc/systemd/system/"+jobBase+".service && test ! -e /etc/systemd/system/"+jobBase+".timer && test ! -L /etc/systemd/system/timers.target.wants/"+jobBase+".timer")
+	}
+	t.Run("TimerUnset", func(t *testing.T) {
+		// Replace the command with one that exits nonzero. A manual run
+		// must wait for the oneshot and report its failure.
+		runVernaOK(t, setTimer[:len(setTimer)-1]...)
+		_, stderr := runVernaFail(t, "app", "--app", testAppName, "timer", "run", "record")
+		if !strings.Contains(stderr, "journalctl -u "+jobBase+".service") {
+			t.Fatalf("unexpected failed job error: %s", stderr)
+		}
+		runOnServer(t, "systemctl is-failed --quiet "+jobBase+".service")
+		runVernaOK(t, "app", "--app", testAppName, "timer", "unset", "record")
+		checkJobRemoved(t)
+		runVernaFail(t, "app", "--app", testAppName, "timer", "run", "record")
+		runVernaOK(t, setTimer...)
+	})
 	t.Run("AppDelete", func(t *testing.T) {
 		out := runVernaOK(t, "app", "--app", testAppName, "delete", "--yes")
 		if !strings.Contains(out, "deleted") {
 			t.Fatalf("app not deleted: %s", out)
 		}
 
+		checkJobRemoved(t)
 		// The drop-in directory left in place by SystemdDropIn is removed too.
 		runOnServer(t, fmt.Sprintf("test ! -e /etc/systemd/system/%s@.service.d", testAppName))
 	})
@@ -1514,6 +1651,26 @@ systemctl show -p InvocationID --value %[2]s@blue.service`, vernaRootDir, testAp
 	app("config", "set", "--on-demand-tls-ask", "")
 	noTLS()
 	app("config", "set", "--on-demand-tls-ask", ask)
+	verify(0)
+	// A timer cleanup failure must leave the live route and TLS in place.
+	app("timer", "set", "--name", "record", "--on-calendar", "daily", "--", "testapp", "--record-job", "tls")
+	const service = "/etc/systemd/system/" + jobBase + ".service"
+	runOnServer(t, "mv "+service+" "+service+".bak && mkdir "+service)
+	_, stderr = runVernaFail(t, "app", "--app", testAppName, "delete", "--yes")
+	runOnServer(t, "rmdir "+service+" && mv "+service+".bak "+service+" && systemctl daemon-reload")
+	if !strings.Contains(stderr, "removing timer") {
+		t.Fatal(stderr)
+	}
+	verify(0)
+	app("timer", "set", "--name", "record", "--on-calendar", "daily", "--", "testapp", "--record-job", "tls")
+	// Force Caddy cleanup to refuse a conflicting administrator route.
+	runOnServer(t, `curl -sf -X POST -H 'Content-Type: application/json' -d '{"@id":"admin_test_route","handle":[{"handler":"static_response","body":"test"}]}' http://localhost:2019/config/apps/http/servers/verna/routes`)
+	_, stderr = runVernaFail(t, "app", "--app", testAppName, "delete", "--yes")
+	if !strings.Contains(stderr, "exclusive HTTP server") {
+		t.Fatal(stderr)
+	}
+	runOnServer(t, "systemctl is-active --quiet "+jobBase+".timer && systemctl is-enabled --quiet "+jobBase+".timer")
+	runOnServer(t, "curl -sf -X DELETE http://localhost:2019/id/admin_test_route")
 	verify(0)
 	app("delete", "--yes")
 	noTLS()

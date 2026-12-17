@@ -188,3 +188,124 @@ func TestActiveReleaseLinkProtectsRegularFile(t *testing.T) {
 		t.Fatalf("original file changed: %q, %v", data, err)
 	}
 }
+
+func TestEnsureActiveBeforeSlotReuse(t *testing.T) {
+	root, slots, app := activeReleaseFixture(t)
+	active := filepath.Join(slots, "active")
+	remote := &localStateRemote{}
+	if err := os.Symlink("blue", active); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureActiveReleaseLink(remote, root, "demo", app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(active); !os.IsNotExist(err) {
+		t.Fatal("stale link left before first deploy")
+	}
+	app.ActiveSlot = "blue"
+	if err := os.Symlink("green", active); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureActiveReleaseLink(remote, root, "demo", app); err != nil {
+		t.Fatal(err)
+	}
+	green := filepath.Join(slots, "green")
+	if err := os.Remove(green); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), green); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := filepath.EvalSymlinks(active); err != nil || got != filepath.Join(root, "apps/demo/releases/r1") {
+		t.Fatalf("published uncommitted release: %s %v", got, err)
+	}
+	app.ActiveSlot = "green"
+	if err := ensureActiveReleaseLink(remote, root, "demo", app); err == nil {
+		t.Fatal("published slot despite release mismatch")
+	}
+}
+
+func TestRollbackAfterFailedDeployment(t *testing.T) {
+	root, slots, app := activeReleaseFixture(t)
+	app.ActiveSlot = "blue"
+	green := filepath.Join(slots, "green")
+	if err := os.Remove(green); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), green); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localStateRemote{}
+	if err := prepareRollbackSlot(remote, root, "demo", app, "blue"); err == nil {
+		t.Fatal("accepted active slot")
+	}
+	if err := prepareRollbackSlot(remote, root, "demo", app, "green"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(green); err != nil || got != filepath.Join(root, "apps/demo/releases/r2") {
+		t.Fatalf("rollback selected %q, %v", got, err)
+	}
+}
+
+func TestCheckTimerCommand(t *testing.T) {
+	root, slots, app := activeReleaseFixture(t)
+	app.ActiveSlot = "blue"
+	remote := &localStateRemote{}
+	if err := ensureActiveReleaseLink(remote, root, "demo", app); err != nil {
+		t.Fatal(err)
+	}
+	job := Timer{ExecPath: "job's executable $HOME"}
+	check := func(wantOK bool) {
+		t.Helper()
+		if err := checkTimerCommand(remote, root, "demo", job); (err == nil) != wantOK {
+			t.Fatalf("checkTimerCommand() error %v, want success %v", err, wantOK)
+		}
+	}
+	exe := filepath.Join(slots, "active", job.ExecPath)
+	if err := os.WriteFile(exe, nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	env := filepath.Join(slots, "active", ".verna/env/runtime.env")
+	if err := os.MkdirAll(filepath.Dir(env), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.Chmod(exe, 0644); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}
+
+func TestCheckReleaseExecutables(t *testing.T) {
+	root := t.TempDir()
+	app := &AppState{
+		ExecPath: "main's file",
+		Timers: map[string]Timer{
+			"first":  {ExecPath: "main's file"},
+			"backup": {ExecPath: "backup $HOME; false", ExecArgs: []string{"secret-argument"}},
+		},
+	}
+	remote := &localStateRemote{}
+	for _, name := range []string{app.ExecPath, app.Timers["backup"].ExecPath} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CheckReleaseExecutables(remote, root, app); err != nil {
+		t.Fatal(err)
+	}
+	job := filepath.Join(root, app.Timers["backup"].ExecPath)
+	for _, change := range []func() error{func() error { return os.Chmod(job, 0644) }, func() error { return os.Remove(job) }} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckReleaseExecutables(remote, root, app)
+		if err == nil || !strings.Contains(err.Error(), "timer backup executable") || strings.Contains(err.Error(), "secret-argument") {
+			t.Fatalf("expected timer-specific error, got %v", err)
+		}
+	}
+}

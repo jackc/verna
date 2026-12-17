@@ -2,9 +2,12 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/jackc/verna/internal/caddy"
@@ -382,6 +385,9 @@ func newAppDeleteCmd() *cobra.Command {
 			if !yes {
 				fmt.Printf("This will permanently delete app %q:\n", appName)
 				fmt.Printf("  - Stop systemd services (%s@blue, %s@green)\n", appName, appName)
+				if n := len(state.Apps[appName].Timers); n > 0 {
+					fmt.Printf("  - Stop and remove %d scheduled job(s) and their timers\n", n)
+				}
 				fmt.Printf("  - Remove systemd unit file and drop-in directory\n")
 				fmt.Printf("  - Remove Caddy route\n")
 				fmt.Printf("  - Delete app directory (%s/apps/%s/)\n", defaultRootDir, appName)
@@ -400,11 +406,39 @@ func newAppDeleteCmd() *cobra.Command {
 				}
 			}
 
-			// Keep the app and its state intact if Caddy cleanup fails.
-			dedicated := state.Apps[appName].OnDemandTLSAsk != ""
+			// A failed timer cleanup must leave the public route serving.
+			// If deletion stops before web teardown, restore active schedules
+			// from the still-committed state, including after a Caddy failure.
+			app := state.Apps[appName]
+			var removed []string
+			restoreTimers := func(cause error) error {
+				if len(removed) == 0 {
+					return cause
+				}
+				if err := stateLock.EnsureActiveReleaseLink(defaultRootDir, appName, app); err != nil {
+					return errors.Join(cause, fmt.Errorf("cannot restore timers %v: %w", removed, err))
+				}
+				cfg := systemd.AppUnitConfig(defaultRootDir, appName, app)
+				for _, name := range removed {
+					if err := systemd.InstallTimer(client, cfg, name, app.Timers[name], nil); err != nil {
+						cause = errors.Join(cause, fmt.Errorf("restoring timer %s: %w", name, err))
+					}
+				}
+				return cause
+			}
+			for _, name := range slices.Sorted(maps.Keys(app.Timers)) {
+				active, err := systemd.RemoveTimer(client, appName, name)
+				if err != nil {
+					return restoreTimers(err)
+				}
+				if active {
+					removed = append(removed, name)
+				}
+			}
+			dedicated := app.OnDemandTLSAsk != ""
 			if dedicated {
 				if err := caddy.DeleteDedicatedRoute(client, state, appName); err != nil {
-					return fmt.Errorf("removing on-demand TLS and route: %w", err)
+					return restoreTimers(fmt.Errorf("removing on-demand TLS and route: %w", err))
 				}
 			}
 

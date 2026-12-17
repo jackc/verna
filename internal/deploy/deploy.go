@@ -56,6 +56,14 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	slotLink := fmt.Sprintf("%s/slots/%s", appDir, targetSlot)
 	unitName := fmt.Sprintf("%s@%s.service", cfg.AppName, targetSlot)
 
+	// A failed publication may have left active pointing at the slot we
+	// are about to reuse. Repair it before touching either slot or release.
+	if len(app.Timers) > 0 {
+		if err := cfg.StateLock.EnsureActiveReleaseLink(cfg.RootDir, cfg.AppName, app); err != nil {
+			return nil, fmt.Errorf("protecting scheduled jobs before deploy: %w", err)
+		}
+	}
+
 	// Step 2: Upload artifact.
 	fmt.Println("  Uploading artifact...")
 	tmpTarball := fmt.Sprintf("/tmp/verna-%s-%s.tar.gz", cfg.AppName, cfg.ReleaseID)
@@ -65,15 +73,14 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 
 	// Step 3: Unpack to release directory.
 	fmt.Printf("  Unpacking to releases/%s...\n", cfg.ReleaseID)
-	if _, err := cfg.Client.Run(fmt.Sprintf("mkdir -p %s && tar -xzf %s -C %s && rm -f %s", releaseDir, tmpTarball, releaseDir, tmpTarball)); err != nil {
+	if _, err := cfg.Client.Run(fmt.Sprintf("mkdir %s && tar -xzf %s -C %s && rm -f %s", releaseDir, tmpTarball, releaseDir, tmpTarball)); err != nil {
 		return nil, fmt.Errorf("unpacking artifact: %w", err)
 	}
 
-	// Step 4: Validate executable exists and is executable.
-	execPath := fmt.Sprintf("%s/%s", releaseDir, app.ExecPath)
-	if _, err := cfg.Client.Run(fmt.Sprintf("test -f %s && test -x %s", execPath, execPath)); err != nil {
+	// Step 4: Reject missing commands before touching the inactive slot.
+	if err := server.CheckReleaseExecutables(cfg.Client, releaseDir, app); err != nil {
 		cfg.Client.Run(fmt.Sprintf("rm -rf %s", releaseDir))
-		return nil, fmt.Errorf("executable %s not found or not executable in release", app.ExecPath)
+		return nil, fmt.Errorf("checking release executables: %w", err)
 	}
 
 	// Step 5: Set ownership.
@@ -106,16 +113,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	// on the target (inactive) slot's restart below, so template upgrades are
 	// health-check-gated exactly like release upgrades — on failure the old
 	// slot keeps serving under the old settings.
-	unitCfg := systemd.UnitConfig{
-		AppName:   cfg.AppName,
-		User:      app.User,
-		Group:     app.Group,
-		RootDir:   cfg.RootDir,
-		ExecPath:  app.ExecPath,
-		ExecArgs:  app.ExecArgs,
-		MemoryMax: app.MemoryMax,
-		CPUQuota:  app.CPUQuota,
-	}
+	unitCfg := systemd.AppUnitConfig(cfg.RootDir, cfg.AppName, app)
 	renderedHash, err := systemd.TemplateUnitHash(unitCfg)
 	if err != nil {
 		return nil, fmt.Errorf("generating systemd unit: %w", err)
@@ -127,6 +125,10 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 			return nil, fmt.Errorf("updating systemd unit: %w", err)
 		}
 		app.UnitContentHash = unitHash
+	}
+
+	if err := systemd.RefreshJobServices(cfg.Client, unitCfg, app.Timers); err != nil {
+		return nil, fmt.Errorf("updating scheduled jobs: %w", err)
 	}
 
 	// Step 10: Run the app setup script if its content changed since the last

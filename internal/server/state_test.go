@@ -554,3 +554,55 @@ func TestOnDemandDomainFormatRequiresPermission(t *testing.T) {
 		}
 	}
 }
+
+func TestTimerStateCompatibility(t *testing.T) {
+	for _, ask := range []string{"", "/ask"} {
+		for _, slot := range []string{"", "blue"} {
+			state := NewServerState()
+			app := &AppState{
+				ActiveSlot: slot, Domains: []string{"example.com"}, OnDemandTLSAsk: ask,
+				Timers: map[string]Timer{
+					"backup": {OnCalendar: "daily", RandomizedDelay: "30min", ExecPath: "bin/tool", ExecArgs: []string{"backup", "--all", ""}},
+					"clean":  {OnCalendar: "hourly", ExecPath: "clean"},
+				},
+			}
+			state.Apps["demo"] = app
+			data, err := Marshal(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Parse(data)
+			if err != nil || !reflect.DeepEqual(got.Apps["demo"], app) {
+				t.Fatalf("round trip %s: %#v, %v", data, got, err)
+			}
+			var legacy struct {
+				Apps map[string]struct {
+					ActiveSlot string `json:"active_slot"`
+				} `json:"apps"`
+			}
+			if err := json.Unmarshal(data, &legacy); err == nil {
+				t.Fatal("old client could silently lose timers")
+			}
+			app.Timers = nil
+			data, err = Marshal(state)
+			if err != nil || strings.Contains(string(data), `"timers"`) {
+				t.Fatalf("empty timer state: %s, %v", data, err)
+			}
+			if err := json.Unmarshal(data, &legacy); err != nil || legacy.Apps["demo"].ActiveSlot != slot {
+				t.Fatalf("old slot representation not restored: %s, %v", data, err)
+			}
+		}
+	}
+}
+
+func TestInvalidScheduledSlot(t *testing.T) {
+	for _, data := range []string{
+		`{"active_slot":{"name":"blue"}}`,
+		`{"active_slot":{},"timers":{"demo":{"on_calendar":"daily","exec_path":"run"}}}`,
+	} {
+		var app AppState
+		if err := json.Unmarshal([]byte(data), &app); err == nil {
+			t.Fatalf("accepted ambiguous active slot %s", data)
+		}
+	}
+}
