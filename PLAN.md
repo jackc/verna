@@ -26,10 +26,10 @@ See the [README](README.md) for current usage.
   inputs. `server audit` supports filters, JSON output, and follow mode.
   Journal retention and tamper resistance remain host policy.
 
-### Implemented on master since v0.8.0
+### v0.9.0
 
-[On-demand TLS for customer domains](README.md#on-demand-tls-for-customer-domains)
-is implemented in `11d90f0`. It requires one app on a dedicated Caddy 2.8+
+[On-demand TLS](README.md#on-demand-tls) lets an app authorize certificate
+issuance for domains between deployments. It requires one app on a dedicated Caddy 2.8+
 instance with the HTTP permission module and a Verna-created HTTP server
 on ports 80 and 443.
 
@@ -73,7 +73,7 @@ same service as timed activations. Unset and app deletion stop and remove
 both units and clear persistent timestamps and failed-unit state.
 
 - Timer setup and manual runs repair `slots/active` from committed state.
-  Deploy repairs it before reusing a slot for apps with jobs. Rollback
+  Deploy and rollback repair stale symlinks before slot reuse. Rollback
   checks the slot against the recorded release after failed deployments.
 - The job starts relative to the working directory selected through
   `slots/active` and refuses to run if the slot port changed between

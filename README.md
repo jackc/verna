@@ -12,7 +12,7 @@ Verna manages two **slots** per application (blue and green), each backed by a s
 
 ### Deploy sequence
 
-1. Determine the inactive slot and repair `slots/active` for apps with scheduled jobs or a deploy hook
+1. Determine the inactive slot and repair any stale `slots/active` symlink
 2. Upload the tarball artifact
 3. Unpack into an immutable release directory
 4. Check the web, deploy hook and scheduled job executables
@@ -440,7 +440,6 @@ For fixed domains, Caddy returns HTTP 503 until the first deployment passes its 
 
 Options:
 - `--exec-path` (required) — relative path to the executable within the artifact directory (e.g. `bin/myapp`); must not be absolute or contain `..`
-- `--caddy-handle-template-path` — path within the artifact where the Caddy handle template is stored (default: `deploy/caddy-handle-template.json`)
 - `--domain` (required, repeatable) — domain name(s) for the app
 - `--on-demand-tls-ask` — private certificate permission path for an app on a dedicated Caddy instance
 - `--health-check-path` — health check endpoint path (default: `/health`)
@@ -448,10 +447,10 @@ Options:
 - `--memory-max` — systemd `MemoryMax=` value (e.g. `512M`, `80%`); unset by default
 - `--cpu-quota` — systemd `CPUQuota=` value (e.g. `150%`); unset by default
 
-#### On-demand TLS for customer domains
+#### On-demand TLS
 
-Use this mode when customers point their own domains at your app and
-the list changes independently of deployments. It requires Caddy 2.8+
+Applications can dynamically authorize certificate issuance for domains
+without requiring a new deployment. This mode requires Caddy 2.8+
 with `tls.permission.http`, one app, and a single Verna-created HTTP
 server on `:80` and `:443`. Verna refuses conflicting routes or TLS
 policies. Upgrade all Verna clients before enabling this feature.
@@ -490,14 +489,19 @@ or unexpected responses abort the switch. Disabling and deleting skip
 these probes. Use `server caddy sync --dry-run` to inspect drift.
 
 The route and permission endpoint switch together to the active port.
-**Check the request host against your active tenants on every request.**
+**Check the request host against your approved domains on every request.**
 Removing a domain from the approval list leaves cached certificates
 usable. Disabling this feature restores fixed routing and removes
 Verna's TLS policies and permission without deleting stored certificates.
 
 #### Caddy handle template
 
-The Caddy handle template is a Go `text/template` producing a JSON array of Caddy handlers, stored as a file in your project and included in the deploy artifact. During `app init`, if the template file doesn't exist at the configured path, you'll be prompted to create one from a preset.
+The Caddy handle template is a Go `text/template` that produces a JSON
+array of Caddy handlers. `verna app deploy` reads it locally from
+`deploy/caddy-handle-template.json`. Override the path with
+`--caddy-handle-template-path` or `VERNA_CADDY_HANDLE_TEMPLATE_PATH`.
+If the file is missing, Verna prompts you to create it from a preset.
+For unattended deploys, make the file available in the CI workspace.
 
 Template variables: `{{.Dial}}` (e.g. `127.0.0.1:18001`) and `{{.SlotDir}}` (e.g. `/var/lib/verna/apps/myapp/slots/blue`).
 
@@ -509,7 +513,7 @@ Template variables: `{{.Dial}}` (e.g. `127.0.0.1:18001`) and `{{.SlotDir}}` (e.g
 | `static-proxy` | Try static files from `public/` first, fall back to reverse proxy. Includes precompressed file support (gzip, zstd, brotli). |
 | `spa-proxy` | SPA with reverse-proxied API. Serves `/assets/*` with immutable cache headers, proxies `/api/*` to the backend, and falls back to `index.html` for client-side routing. For SvelteKit (adapter-static) or similar SPA frameworks. |
 
-Each deploy reads the template from the artifact, so different versions of your app can have different Caddy routing. Rollback restores the previous deployment's routing configuration.
+Verna saves the template with each release and records it in the slot’s configuration. Rollback restores the previous deployment's routing configuration.
 
 ### List apps
 
@@ -799,7 +803,10 @@ tar czf myapp.tar.gz -C dist .
 verna --ssh-host myserver app --app myapp deploy myapp.tar.gz
 ```
 
-The deploy command takes a `.tar.gz` file as its argument. The build system (goreleaser, Makefile, CI script, etc.) is responsible for producing the tarball. Verna uploads it to the server, unpacks it, and validates that the executable exists. The binary path is configured as an app-level setting (see `app init` above). The Caddy handle template is read from the artifact at the configured path (see `app init`), so each deploy can have its own routing configuration. After switching Caddy, Verna writes the new active slot to `verna.json` before stopping the old service; a failed state write restores the previous route and stops the target.
+Verna validates the local [Caddy handle template](#caddy-handle-template),
+uploads the tarball and checks the configured executables before reusing
+the inactive slot. See the [deploy sequence](#deploy-sequence) for the
+order of health checks, traffic switching and recovery on failure.
 
 Old releases beyond the retention limit (default 5) are automatically pruned after each successful deploy.
 
@@ -891,9 +898,10 @@ release. The link appears on the first successful deploy. It points to
 The app's `active_slot` in `verna.json` is authoritative. Deploy and rollback
 replace the link atomically after Caddy and the state file both update
 successfully. If a health check, TLS probe, Caddy update, or state write
-fails, the new release is never published. For apps with jobs or a deploy hook, deploy
-first repairs a stale link from committed state before reusing the inactive
-slot. If that repair fails, deploy stops. Rollback also restores the target
+fails, Verna does not publish the target through the link. Before reusing
+the inactive slot, deploy and rollback repair a stale symlink from committed
+state. Deploy also requires a working link for previously deployed apps
+with jobs or a deploy hook. Rollback restores the target
 slot's recorded release if a failed deploy left a different build there.
 
 If the link update itself fails, Verna writes a warning to stderr and
@@ -920,7 +928,10 @@ directory occupies `slots/active`, inspect and move it aside first.
 
 ## Artifact format
 
-Artifacts are `.tar.gz` files produced by your build system. There is no specific format. The app `--exec-path` controls what executable is run. The Caddy handle template file (default at `deploy/caddy-handle-template.json` within the artifact) controls routing behavior.
+Package your app as a `.tar.gz` archive. Include the executable specified
+by `--exec-path` and any configured deploy hook and scheduled job executables.
+Their paths are relative to the archive root. The [Caddy handle template](#caddy-handle-template)
+is supplied separately at deploy time.
 
 Release IDs are generated automatically from the deploy timestamp and a SHA-256 hash prefix of the tarball contents (e.g. `20260307T120102Z-a1b2c3d4e5f6`).
 
