@@ -68,28 +68,17 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		return nil, fmt.Errorf("protecting active release before deploy: %w", err)
 	}
 
-	// Step 2: Upload artifact.
-	fmt.Println("  Uploading artifact...")
-	tmpTarball := fmt.Sprintf("/tmp/verna-%s-%s.tar.gz", cfg.AppName, cfg.ReleaseID)
-	if err := cfg.Client.Upload(cfg.TarballReader, tmpTarball); err != nil {
-		return nil, fmt.Errorf("uploading artifact: %w", err)
-	}
-
-	// Step 3: Unpack to release directory.
-	fmt.Printf("  Unpacking to releases/%s...\n", cfg.ReleaseID)
-	if _, err := cfg.Client.Run(fmt.Sprintf("mkdir %s && tar -xzf %s -C %s && rm -f %s", releaseDir, tmpTarball, releaseDir, tmpTarball)); err != nil {
+	// Steps 2–4: Upload and secure the release before exposing it to the app.
+	fmt.Printf("  Uploading and unpacking artifact to releases/%s...\n", cfg.ReleaseID)
+	cmd := unpackReleaseCommand(releaseDir, "root:"+app.Group)
+	if _, err := cfg.Client.RunWithInput(cmd, cfg.TarballReader); err != nil {
 		return nil, fmt.Errorf("unpacking artifact: %w", err)
 	}
 
-	// Step 4: Reject missing commands before touching the inactive slot.
+	// Step 5: Reject missing commands before touching the inactive slot.
 	if err := server.CheckReleaseExecutables(cfg.Client, releaseDir, app); err != nil {
 		cfg.Client.Run(fmt.Sprintf("rm -rf %s", releaseDir))
 		return nil, fmt.Errorf("checking release executables: %w", err)
-	}
-
-	// Step 5: Set ownership.
-	if _, err := cfg.Client.Run(fmt.Sprintf("chown -R %s:%s %s", app.User, app.Group, releaseDir)); err != nil {
-		return nil, fmt.Errorf("setting release ownership: %w", err)
 	}
 
 	// Older clients pointed fixed domains straight at blue during app init.

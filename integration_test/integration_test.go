@@ -142,6 +142,12 @@ test ! -e ../../shared/fail-hook
 			os.Exit(1)
 		}
 
+		// Verify that even an owner-only executable can run after deployment.
+		if err := os.Chmod(testAppBinPath, 0700); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
 		// Create tarball.
 		testAppTarball = filepath.Join(tmpDir, "testapp.tar.gz")
 		cmd := exec.Command("tar", "-czf", testAppTarball, "-C", testAppBinDir, "testapp", "migrate")
@@ -679,6 +685,21 @@ func TestFullLifecycle(t *testing.T) {
 			t.Fatalf("expected blue slot: %s", out)
 		}
 		assertActiveRelease(t, "blue")
+
+		// Check filesystem access outside the service sandbox.
+		runOnServer(t, `set -eu
+cd -P `+activeLink+`
+test "$(stat -c %U:%G testapp)" = root:`+testAppName+`
+test -z "$(find . ! -user root -print -quit)"
+runuser -u `+testAppName+` -- sh -ec '
+    test -r testapp
+    test -x testapp
+    test ! -w .
+    test ! -w testapp
+    test ! -w migrate
+    test ! -w .verna/env/runtime.env
+    test -w ../../shared
+'`)
 
 		// Verify the app is reachable through Caddy.
 		healthOut := runOnServer(t, fmt.Sprintf(`curl -sf -H "Host: %s" http://127.0.0.1:80/health`, testDomain))

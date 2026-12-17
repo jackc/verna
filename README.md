@@ -891,6 +891,12 @@ restore previously active timers it already removed.
       shared/                        # persistent mutable data
 ```
 
+New releases are owned by `root`. Verna grants the app group read access
+to artifact files and execute access to directories and executables. The
+app cannot change the release, even outside the systemd sandbox. Use
+`shared/` for writable data. Existing releases keep their original
+ownership, including when you roll back.
+
 Tools can use `/var/lib/verna/apps/myapp/slots/active` to reach the current
 release. The link appears on the first successful deploy. It points to
 `blue` or `green`, which in turn points to the release directory.
@@ -932,6 +938,12 @@ Package your app as a `.tar.gz` archive. Include the executable specified
 by `--exec-path` and any configured deploy hook and scheduled job executables.
 Their paths are relative to the archive root. The [Caddy handle template](#caddy-handle-template)
 is supplied separately at deploy time.
+
+Keep the top-level `.verna/` path free for generated metadata. Symlinks
+must be relative and resolve to existing targets inside the release.
+Verna removes group and other write permissions and clears setuid, setgid
+and sticky bits. Files packaged with owner-only access become readable by
+the app group, while public files remain public.
 
 Release IDs are generated automatically from the deploy timestamp and a SHA-256 hash prefix of the tarball contents (e.g. `20260307T120102Z-a1b2c3d4e5f6`).
 

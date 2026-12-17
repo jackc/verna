@@ -1,8 +1,14 @@
 package deploy
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -93,5 +99,89 @@ func TestGenerateReleaseID_NonexistentFile(t *testing.T) {
 	_, err := GenerateReleaseID(ts, "/nonexistent/file.tar.gz")
 	if err == nil {
 		t.Fatal("expected error for nonexistent file")
+	}
+}
+
+// Exercise the Ubuntu extraction script without requiring root. The server
+// integration test checks the actual root:app ownership and app-user access.
+func TestUnpackRelease(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("remote script uses GNU utilities")
+	}
+	for _, tc := range []struct {
+		name, link, wantError string
+	}{
+		{"internal link", "bin/app", ""},
+		{"outside link", "../artifact.tar.gz", "outside release"},
+		{"absolute link", "/tmp", "absolute symlink"},
+		{"metadata", "", "reserved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dest := filepath.Join(parent, "app's new release")
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(gz)
+			entries := []tar.Header{
+				{Name: "./", Typeflag: tar.TypeDir, Mode: 0777},
+				{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0700},
+				{Name: "bin/app", Mode: 0700},
+				{Name: "private", Mode: 0600},
+				{Name: "public", Mode: 0666},
+				{Name: "executable", Mode: 06777},
+			}
+			if tc.link == "" {
+				entries = append(entries, tar.Header{Name: ".verna/", Typeflag: tar.TypeDir, Mode: 0755})
+			} else {
+				entries = append(entries, tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: tc.link})
+			}
+			for _, h := range entries {
+				if err := tw.WriteHeader(&h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+			run := func() (string, error) {
+				cmd := exec.Command("sh", "-c", unpackReleaseCommand(dest, owner))
+				cmd.Stdin = bytes.NewReader(buf.Bytes())
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+			out, err := run()
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(out, tc.wantError) {
+					t.Fatalf("expected %q, got %v: %s", tc.wantError, err, out)
+				}
+				if files, err := os.ReadDir(parent); err != nil || len(files) != 0 {
+					t.Fatalf("failed unpack left files: %v, %v", files, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unpack: %v: %s", err, out)
+			}
+			for path, want := range map[string]os.FileMode{
+				".": 0755, "bin": 0750, "bin/app": 0750, "link": 0750,
+				"private": 0640, "public": 0644, "executable": 0755,
+			} {
+				info, err := os.Stat(filepath.Join(dest, path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Mode() &^ os.ModeDir; got != want {
+					t.Errorf("%s mode = %v, want %v", path, got, want)
+				}
+			}
+			if out, err := run(); err == nil || !strings.Contains(out, "already exists") {
+				t.Fatalf("expected release collision, got %v: %s", err, out)
+			}
+		})
 	}
 }
