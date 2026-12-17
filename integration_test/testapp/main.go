@@ -14,6 +14,14 @@ func main() {
 		port = "8080"
 	}
 
+	http.HandleFunc("/internal/tls-ask", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("domain") == "verna-itest.example.com" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		fmt.Fprintln(w, "ok")
@@ -31,8 +39,8 @@ func main() {
 		os.Exit(0)
 	}()
 
-	fmt.Printf("listening on :%s\n", port)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	fmt.Printf("listening on 127.0.0.1:%s\n", port)
+	if err := http.ListenAndServe("127.0.0.1:"+port, nil); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

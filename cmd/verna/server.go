@@ -894,7 +894,7 @@ func newServerCaddySyncCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "sync",
-		Short: "Reconcile Verna-owned Caddy routes with server state",
+		Short: "Reconcile Verna-owned Caddy routes and on-demand TLS with server state",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := connectToServer(cmd)
@@ -935,7 +935,7 @@ func newServerCaddySyncCmd() *cobra.Command {
 					return planErr
 				}
 				if len(plan.Stale) > 0 && !yes {
-					fmt.Printf("\nPrune %d stale %s route(s)? [y/N] ", len(plan.Stale), caddy.RouteIDPrefix)
+					fmt.Printf("\nPrune %d stale %s object(s)? [y/N] ", len(plan.Stale), caddy.RouteIDPrefix)
 					answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 					if strings.TrimSpace(strings.ToLower(answer)) != "y" {
 						markAuditCanceled(cmd)
@@ -963,8 +963,8 @@ func newServerCaddySyncCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "compare and classify routes without changing Caddy")
-	cmd.Flags().BoolVar(&prune, "prune", false, "remove stale routes in Verna's reserved ID namespace")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "compare routes and on-demand TLS without changing Caddy")
+	cmd.Flags().BoolVar(&prune, "prune", false, "remove stale routes and TLS objects in Verna's reserved ID namespace")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip the pruning confirmation prompt")
 	return markAudited(cmd, "server.caddy.sync")
 }
@@ -1009,6 +1009,17 @@ func printCaddySyncPlan(plan caddy.SyncPlan, dryRun bool) {
 		}
 	}
 	for _, stale := range plan.Stale {
+		if stale.TLS {
+			verb := "keep"
+			if plan.Prune {
+				verb = "prune"
+				if plan.Applied {
+					verb = "pruned"
+				}
+			}
+			fmt.Printf("  %-7s stale TLS object %s (%s)\n", verb, stale.RouteID, stale.Server)
+			continue
+		}
 		if plan.Prune {
 			verb := "prune"
 			if plan.Applied {
@@ -1034,7 +1045,16 @@ func printCaddySyncSummary(plan caddy.SyncPlan) {
 			repairs++
 		}
 	}
-	fmt.Printf("Caddy route sync complete: %d route repair(s), %d stale route(s) pruned.\n", repairs, len(plan.Stale))
+	tls := 0
+	for _, item := range plan.Stale {
+		if item.TLS {
+			tls++
+		}
+	}
+	fmt.Printf("Caddy route sync complete: %d route repair(s), %d stale route(s) pruned.\n", repairs, len(plan.Stale)-tls)
+	if tls > 0 {
+		fmt.Printf("Pruned %d stale TLS object(s).\n", tls)
+	}
 }
 
 func caddyDoctorResults(client *ssh.Client, state *server.CaddyState) []checkResult {

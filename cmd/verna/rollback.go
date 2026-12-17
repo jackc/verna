@@ -94,6 +94,7 @@ func newRollbackCmd() *cobra.Command {
 			// before stopping the old one.
 			fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, target.Port)
 			routeCfg := caddy.RouteConfig{
+				OnDemandTLSAsk:      app.OnDemandTLSAsk,
 				AppName:             appName,
 				CaddyServer:         app.CaddyServer,
 				Domains:             app.Domains,
@@ -102,15 +103,7 @@ func newRollbackCmd() *cobra.Command {
 				SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, targetSlot),
 			}
 			previousActiveSlot := app.ActiveSlot
-			previous := app.Slots[previousActiveSlot]
-			previousRouteCfg := caddy.RouteConfig{
-				AppName:             appName,
-				CaddyServer:         app.CaddyServer,
-				Domains:             app.Domains,
-				Port:                previous.Port,
-				CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(previousActiveSlot),
-				SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, previousActiveSlot),
-			}
+			previousRouteCfg := caddy.StateRoute(defaultRootDir, appName, app)
 			previousLastModifiedBy := state.LastModifiedBy
 			persist := func() error {
 				app.ActiveSlot = targetSlot
@@ -131,15 +124,7 @@ func newRollbackCmd() *cobra.Command {
 				}
 				return errors.Join(cleanupErrors...)
 			}
-			if err := caddy.CommitRouteSwitch(
-				routeCfg,
-				previousRouteCfg,
-				func(route caddy.RouteConfig) error {
-					return caddy.UpdateAppRoute(client, route)
-				},
-				persist,
-				cleanupTarget,
-			); err != nil {
+			if err := caddy.CommitAppSwitch(client, state, routeCfg, previousRouteCfg, persist, cleanupTarget); err != nil {
 				return fmt.Errorf("committing rollback traffic state: %w", err)
 			}
 

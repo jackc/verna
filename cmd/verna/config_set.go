@@ -15,6 +15,7 @@ import (
 func newConfigSetCmd() *cobra.Command {
 	var (
 		domains            []string
+		askPath            string
 		execPath           string
 		healthCheckPath    string
 		healthCheckTimeout int
@@ -29,7 +30,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain or --on-demand-tls-ask update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -39,14 +40,17 @@ func newConfigSetCmd() *cobra.Command {
 
 			// Check that at least one flag was provided.
 			flags := cmd.Flags()
-			if !flags.Changed("domain") && !flags.Changed("exec-path") &&
+			if !flags.Changed("on-demand-tls-ask") && !flags.Changed("domain") && !flags.Changed("exec-path") &&
 				!flags.Changed("health-check-path") &&
 				!flags.Changed("health-check-timeout") && !flags.Changed("release-retention") &&
 				!flags.Changed("exec-arg") && !flags.Changed("memory-max") && !flags.Changed("cpu-quota") &&
 				!flags.Changed("systemd-dropin-path") && !flags.Changed("setup-script-path") {
-				return fmt.Errorf("no settings to update (use --domain, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, --systemd-dropin-path, or --setup-script-path)")
+				return fmt.Errorf("no settings to update (use --domain, --on-demand-tls-ask, --exec-path, --health-check-path, --health-check-timeout, --release-retention, --exec-arg, --memory-max, --cpu-quota, --systemd-dropin-path, or --setup-script-path)")
 			}
 
+			if err := caddy.ValidateAskPath(askPath); err != nil {
+				return err
+			}
 			if flags.Changed("exec-path") {
 				if err := systemd.ValidateExecPath(execPath); err != nil {
 					return fmt.Errorf("invalid --exec-path: %w", err)
@@ -108,10 +112,26 @@ func newConfigSetCmd() *cobra.Command {
 			}
 
 			// Apply changes.
+			previousRoute := caddy.StateRoute(defaultRootDir, appName, app)
 			needCaddyUpdate := false
 			needSystemdUpdate := false
 			needDropInUpdate := false
 
+			if flags.Changed("on-demand-tls-ask") {
+				if askPath != "" {
+					if err := caddy.CheckAppExclusivity(state, appName, true); err != nil {
+						return err
+					}
+					if app.OnDemandTLSAsk == "" {
+						if err := caddy.CheckOnDemandSupport(client); err != nil {
+							return err
+						}
+					}
+				}
+				app.OnDemandTLSAsk = askPath
+				needCaddyUpdate = true
+				fmt.Printf("  On-demand TLS ask: %s\n", displayValue(askPath))
+			}
 			if flags.Changed("domain") {
 				if len(domains) == 0 {
 					return fmt.Errorf("at least one --domain is required")
@@ -180,101 +200,91 @@ func newConfigSetCmd() *cobra.Command {
 				}
 			}
 
-			// Run the setup script immediately if one was set. The run hash is
-			// stamped only on success; on failure the setting is still saved
-			// (below), and the missing stamp means the next deploy retries.
-			var setupErr error
-			if flags.Changed("setup-script-path") && app.SetupScript != "" {
-				fmt.Println("Running setup script...")
-				setupErr = server.RunSetupScript(client, defaultRootDir, appName, app.SetupScript, os.Stdout, os.Stderr)
-				if setupErr == nil {
-					app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
+			// Caddy goes first for mixed changes. A failed probe or route
+			// update must not run a root script or install/restart a unit.
+			// A later install or state write error restores the old route.
+			var setupErr, healthCheckErr error
+			applyAndSave := func() error {
+				// Run the setup script immediately if one was set. The run hash is
+				// stamped only on success; on failure the setting is still saved
+				// (below), and the missing stamp means the next deploy retries.
+				if flags.Changed("setup-script-path") && app.SetupScript != "" {
+					fmt.Println("Running setup script...")
+					setupErr = server.RunSetupScript(client, defaultRootDir, appName, app.SetupScript, os.Stdout, os.Stderr)
+					if setupErr == nil {
+						app.SetupScriptRunHash = server.SetupScriptHash(app.SetupScript)
+					}
 				}
-			}
 
-			// Update Caddy route if domains changed.
+				// Regenerate systemd configuration if exec path, exec args,
+				// resource limits, or the user drop-in changed. A failed
+				// verification aborts before anything is installed or saved.
+				if needSystemdUpdate || needDropInUpdate {
+					unitCfg := systemd.UnitConfig{
+						AppName:   appName,
+						User:      app.User,
+						Group:     app.Group,
+						RootDir:   defaultRootDir,
+						ExecPath:  app.ExecPath,
+						ExecArgs:  app.ExecArgs,
+						MemoryMax: app.MemoryMax,
+						CPUQuota:  app.CPUQuota,
+					}
+
+					if needSystemdUpdate {
+						fmt.Println("Regenerating systemd unit...")
+						unitHash, err := systemd.InstallTemplateUnit(client, unitCfg, app.SystemdDropIn)
+						if err != nil {
+							return err
+						}
+						app.UnitContentHash = unitHash
+					}
+
+					if needDropInUpdate {
+						if app.SystemdDropIn == "" {
+							fmt.Println("Removing systemd drop-in...")
+							if err := systemd.RemoveUserDropIn(client, appName); err != nil {
+								return err
+							}
+						} else {
+							fmt.Println("Installing systemd drop-in...")
+							if err := systemd.InstallUserDropIn(client, unitCfg, app.SystemdDropIn); err != nil {
+								return err
+							}
+						}
+					}
+
+					// Restart active slot if deployed. This is the one restart with no
+					// blue/green protection, so health-check it and report loudly.
+					if app.ActiveSlot != "" {
+						unitName := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
+						fmt.Printf("Restarting %s...\n", unitName)
+						if _, err := client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
+							healthCheckErr = fmt.Errorf("restarting %s: %w", unitName, err)
+						} else {
+							port := app.Slots[app.ActiveSlot].Port
+							timeout := time.Duration(app.HealthCheckTimeout) * time.Second
+							fmt.Printf("Waiting for health check (http://127.0.0.1:%d%s)...\n", port, app.HealthCheckPath)
+							healthCheckErr = health.WaitForHealthy(client, port, app.HealthCheckPath, timeout)
+						}
+					}
+				}
+
+				// Setup and restart failures are reported after saving the
+				// settings that were installed, so retries use the new state.
+				if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
+					return fmt.Errorf("writing server state: %w", err)
+				}
+				return nil
+			}
 			if needCaddyUpdate {
 				fmt.Println("Updating Caddy route...")
-				activeSlot := app.ActiveSlot
-				if activeSlot == "" {
-					activeSlot = "blue"
+				target := caddy.StateRoute(defaultRootDir, appName, app)
+				if err := caddy.CommitAppSwitch(client, state, target, previousRoute, applyAndSave, func() error { return nil }); err != nil {
+					return err
 				}
-				activePort := app.Slots[activeSlot].Port
-				handleTemplate := app.EffectiveCaddyHandleTemplate(activeSlot)
-				if handleTemplate == "" {
-					handleTemplate = caddy.DefaultHandleTemplate
-				}
-				if err := caddy.UpdateAppRoute(client, caddy.RouteConfig{
-					AppName:             appName,
-					CaddyServer:         app.CaddyServer,
-					Domains:             app.Domains,
-					Port:                activePort,
-					CaddyHandleTemplate: handleTemplate,
-					SlotDir:             fmt.Sprintf("%s/apps/%s/slots/%s", defaultRootDir, appName, activeSlot),
-				}); err != nil {
-					return fmt.Errorf("updating Caddy route: %w", err)
-				}
-			}
-
-			// Regenerate systemd configuration if exec path, exec args,
-			// resource limits, or the user drop-in changed. A failed
-			// verification aborts before anything is installed or saved.
-			var healthCheckErr error
-			if needSystemdUpdate || needDropInUpdate {
-				unitCfg := systemd.UnitConfig{
-					AppName:   appName,
-					User:      app.User,
-					Group:     app.Group,
-					RootDir:   defaultRootDir,
-					ExecPath:  app.ExecPath,
-					ExecArgs:  app.ExecArgs,
-					MemoryMax: app.MemoryMax,
-					CPUQuota:  app.CPUQuota,
-				}
-
-				if needSystemdUpdate {
-					fmt.Println("Regenerating systemd unit...")
-					unitHash, err := systemd.InstallTemplateUnit(client, unitCfg, app.SystemdDropIn)
-					if err != nil {
-						return err
-					}
-					app.UnitContentHash = unitHash
-				}
-
-				if needDropInUpdate {
-					if app.SystemdDropIn == "" {
-						fmt.Println("Removing systemd drop-in...")
-						if err := systemd.RemoveUserDropIn(client, appName); err != nil {
-							return err
-						}
-					} else {
-						fmt.Println("Installing systemd drop-in...")
-						if err := systemd.InstallUserDropIn(client, unitCfg, app.SystemdDropIn); err != nil {
-							return err
-						}
-					}
-				}
-
-				// Restart active slot if deployed. This is the one restart with no
-				// blue/green protection, so health-check it and report loudly.
-				if app.ActiveSlot != "" {
-					unitName := fmt.Sprintf("%s@%s.service", appName, app.ActiveSlot)
-					fmt.Printf("Restarting %s...\n", unitName)
-					if _, err := client.Run(fmt.Sprintf("systemctl restart %s", unitName)); err != nil {
-						healthCheckErr = fmt.Errorf("restarting %s: %w", unitName, err)
-					} else {
-						port := app.Slots[app.ActiveSlot].Port
-						timeout := time.Duration(app.HealthCheckTimeout) * time.Second
-						fmt.Printf("Waiting for health check (http://127.0.0.1:%d%s)...\n", port, app.HealthCheckPath)
-						healthCheckErr = health.WaitForHealthy(client, port, app.HealthCheckPath, timeout)
-					}
-				}
-			}
-
-			// Write updated state. The settings were applied even if the restart
-			// or health check failed, so verna.json must reflect them.
-			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
-				return fmt.Errorf("writing server state: %w", err)
+			} else if err := applyAndSave(); err != nil {
+				return err
 			}
 
 			if setupErr != nil {
@@ -295,6 +305,7 @@ func newConfigSetCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&askPath, "on-demand-tls-ask", "", "private permission path for on-demand TLS (empty disables it)")
 	cmd.Flags().StringArrayVar(&domains, "domain", nil, "domain name for the app (repeatable, replaces all existing domains)")
 	cmd.Flags().StringVar(&execPath, "exec-path", "", "relative path to executable in artifact directory")
 	cmd.Flags().StringVar(&healthCheckPath, "health-check-path", "", "health check endpoint path")

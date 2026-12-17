@@ -301,11 +301,11 @@ verna --ssh-host myserver server caddy sync --dry-run
 # Repair missing routes and unambiguous drift
 verna --ssh-host myserver server caddy sync
 
-# Also remove stale Verna route IDs (prompts for confirmation)
+# Also remove stale Verna route and TLS IDs (prompts for confirmation)
 verna --ssh-host myserver server caddy sync --prune
 ```
 
-Sync rebuilds only the exact application routes declared by `verna.json` and preserves all unrelated Caddy configuration. Before repairing a deployed app's route, it verifies that the state-declared service and health endpoint are healthy. A route pointing at the other blue/green slot is treated as ambiguous and is never overwritten automatically.
+Sync rebuilds the application routes and on-demand TLS settings declared by `verna.json` and preserves unrelated Caddy configuration. Before repairing a deployed app's route, it verifies that the state-declared service and health endpoint are healthy. A route pointing at the other blue/green slot is treated as ambiguous and is never overwritten automatically.
 
 Missing HTTP servers are recreated only when `caddy_servers` records that Verna created the server and includes its original bootstrap listeners. Verna never guesses listeners or TLS settings for an external server. Concurrent Caddy changes are protected by ETag/`If-Match` checks and bounded retries.
 
@@ -430,10 +430,58 @@ Options:
 - `--exec-path` (required) — relative path to the executable within the artifact directory (e.g. `bin/myapp`); must not be absolute or contain `..`
 - `--caddy-handle-template-path` — path within the artifact where the Caddy handle template is stored (default: `deploy/caddy-handle-template.json`)
 - `--domain` (required, repeatable) — domain name(s) for the app
+- `--on-demand-tls-ask` — private certificate permission path for an app on a dedicated Caddy instance
 - `--health-check-path` — health check endpoint path (default: `/health`)
 - `--exec-arg` — arguments appended to the executable in ExecStart (repeatable)
 - `--memory-max` — systemd `MemoryMax=` value (e.g. `512M`, `80%`); unset by default
 - `--cpu-quota` — systemd `CPUQuota=` value (e.g. `150%`); unset by default
+
+#### On-demand TLS for customer domains
+
+Use this mode when customers point their own domains at your app and
+the list changes independently of deployments. It requires Caddy 2.8+
+with `tls.permission.http`, one app, and a single Verna-created HTTP
+server on `:80` and `:443`. Verna refuses conflicting routes or TLS
+policies. Upgrade all Verna clients before enabling this feature.
+On-demand apps store the required names in `domains.required` in
+`verna.json`. Verna 0.8.0 expects an array and will reject this file,
+even for read-only commands. Disabling on-demand TLS restores the array.
+
+```sh
+verna --ssh-host myserver app --app hub init --exec-path bin/hub \
+  --domain hub.example.com --on-demand-tls-ask /internal/tls-ask
+
+# Enable or change the path on an existing app
+verna --ssh-host myserver app --app hub config set --on-demand-tls-ask /internal/tls-ask
+verna --ssh-host myserver app --app hub config get on-demand-tls-ask
+verna --ssh-host myserver app --app hub status
+
+# Restore fixed routing for the configured --domain names
+verna --ssh-host myserver app --app hub config set --on-demand-tls-ask ''
+```
+
+Supply a clean absolute path without a query, fragment, wildcard, or
+percent escape. Bind the app to loopback and implement
+`GET /internal/tls-ask?domain=NAME` on its slot port. Return a 2xx response
+only for domains you have verified and currently serve. Return 403 or
+404 for unknown and disabled domains. Keep this check fast and protect
+it against excessive request volume. Verna blocks the configured path
+and its descendants on the public HTTPS route before running your
+handle template. Keep the endpoint private in your app as well.
+
+The first healthy deployment activates the HTTPS catch-all and HTTP
+redirect. Caddy obtains certificates on demand, including for every
+`--domain` name. Verna checks each of those names and a random unknown
+name under `example.invalid` before deploys, rollbacks, live path or
+domain changes, and sync repairs. Redirects, timeouts, server errors,
+or unexpected responses abort the switch. Disabling and deleting skip
+these probes. Use `server caddy sync --dry-run` to inspect drift.
+
+The route and permission endpoint switch together to the active port.
+**Check the request host against your active tenants on every request.**
+Removing a domain from the approval list leaves cached certificates
+usable. Disabling this feature restores fixed routing and removes
+Verna's TLS policies and permission without deleting stored certificates.
 
 #### Caddy handle template
 
@@ -478,6 +526,10 @@ verna --ssh-host myserver app --app myapp config get exec-path
 # Update settings (regenerates systemd unit and Caddy route as needed)
 verna --ssh-host myserver app --app myapp config set --domain newdomain.example.com --health-check-timeout 30
 ```
+
+When a command combines routing changes with a setup script or systemd
+changes, Verna updates Caddy first. If the probes or Caddy update fail,
+the script, unit, drop-in, and running service remain untouched.
 
 Regenerated systemd units are checked with `systemd-analyze verify` before they are installed. Changing `--exec-path`, `--exec-arg`, `--memory-max`, `--cpu-quota`, or `--systemd-dropin-path` restarts the active slot and then runs the app's health check — unlike a deploy, this restart has no blue/green protection, so a failing health check is reported loudly (the setting is still saved; fix it or deploy a known-good release).
 
@@ -683,6 +735,10 @@ Unit tests run without any special setup:
 ```sh
 go test ./...
 ```
+
+To exercise the generated configuration locally with a temporary Caddy
+issuer and loopback listeners, run
+`VERNA_TEST_CADDY_BIN="$(command -v caddy)" go test ./internal/caddy -run TestLiveCaddyOnDemand -v`.
 
 ### Integration tests
 

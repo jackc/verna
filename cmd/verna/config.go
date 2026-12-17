@@ -42,6 +42,7 @@ func newConfigListCmd() *cobra.Command {
 				return err
 			}
 
+			printSetting("on-demand-tls-ask", app.OnDemandTLSAsk)
 			printSetting("domains", strings.Join(app.Domains, ", "))
 			printSetting("exec-path", app.ExecPath)
 			printSetting("health-check-path", app.HealthCheckPath)
@@ -96,6 +97,8 @@ func newConfigGetCmd() *cobra.Command {
 			}
 
 			switch key {
+			case "on-demand-tls-ask":
+				fmt.Println(app.OnDemandTLSAsk)
 			case "domains":
 				fmt.Println(strings.Join(app.Domains, ", "))
 			case "exec-path":
@@ -119,7 +122,7 @@ func newConfigGetCmd() *cobra.Command {
 			case "caddy-server":
 				fmt.Println(app.CaddyServer)
 			default:
-				return fmt.Errorf("unknown config key %q (valid keys: domains, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
+				return fmt.Errorf("unknown config key %q (valid keys: domains, on-demand-tls-ask, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
 			}
 
 			return nil

@@ -3,6 +3,9 @@ package caddy
 import (
 	"errors"
 	"fmt"
+
+	"github.com/jackc/verna/internal/server"
+	"github.com/jackc/verna/internal/ssh"
 )
 
 // CommitRouteSwitch applies a route change and then durably persists the state
@@ -37,4 +40,59 @@ func CommitRouteSwitch(
 	}
 
 	return nil
+}
+
+// StateRoute describes the public configuration before a switch. A pending
+// on-demand app has no public route until its first successful deployment.
+func StateRoute(rootDir, name string, app *server.AppState) RouteConfig {
+	slot := app.ActiveSlot
+	if slot == "" {
+		slot = "blue"
+	}
+	cfg := RouteConfig{
+		AppName:             name,
+		CaddyServer:         app.CaddyServer,
+		Domains:             app.Domains,
+		Port:                app.Slots[slot].Port,
+		SlotDir:             fmt.Sprintf("%s/apps/%s/slots/%s", rootDir, name, slot),
+		CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(slot),
+		OnDemandTLSAsk:      app.OnDemandTLSAsk,
+	}
+	if app.ActiveSlot == "" {
+		cfg.CaddyHandleTemplate = DefaultHandleTemplate
+		cfg.Pending = app.OnDemandTLSAsk != ""
+	}
+	return cfg
+}
+
+// CommitAppSwitch verifies the new permission endpoint before publishing
+// traffic. Compensation restores the previously committed configuration
+// without depending on the availability of a new probe.
+func CommitAppSwitch(client *ssh.Client, state *server.ServerState, target, previous RouteConfig, persist, cleanup func() error) error {
+	if target.OnDemandTLSAsk == "" && previous.OnDemandTLSAsk == "" {
+		return CommitRouteSwitch(target, previous, func(cfg RouteConfig) error {
+			return UpdateAppRoute(client, cfg)
+		}, persist, cleanup)
+	}
+	if target.OnDemandTLSAsk != "" && !target.Pending {
+		if err := probeSlot(client, target); err != nil {
+			return errors.Join(err, cleanup())
+		}
+	}
+	return adminClient(client).commitDedicated(state, target, previous, persist, cleanup)
+}
+
+func (api adminAPI) commitDedicated(state *server.ServerState, target, previous RouteConfig, persist, cleanup func() error) error {
+	var guard *dedicatedTarget
+	return CommitRouteSwitch(target, previous, func(cfg RouteConfig) error {
+		next, err := dedicatedRoute(cfg)
+		if err != nil {
+			return err
+		}
+		if err := api.applyDedicated(state, next, guard); err != nil {
+			return err
+		}
+		guard = &next
+		return nil
+	}, persist, cleanup)
 }

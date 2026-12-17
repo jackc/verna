@@ -342,13 +342,16 @@ func requestedAuditDetails(cmd *cobra.Command, args []string, action string) map
 		addStringFlag(details, cmd, "memory-max")
 		addStringFlag(details, cmd, "cpu-quota")
 		addStringFlag(details, cmd, "caddy-server")
+		if ask, err := cmd.Flags().GetString("on-demand-tls-ask"); err == nil && ask != "" {
+			details["on_demand_tls_ask"] = contentFingerprint(ask)
+		}
 		if values, err := cmd.Flags().GetStringArray("exec-arg"); err == nil {
 			details["exec_args"] = sliceFingerprint(values)
 		}
 	case "app.config.set":
 		var changed []string
 		for _, name := range []string{
-			"domain", "exec-path", "health-check-path", "health-check-timeout",
+			"domain", "on-demand-tls-ask", "exec-path", "health-check-path", "health-check-timeout",
 			"release-retention", "exec-arg", "memory-max", "cpu-quota",
 			"systemd-dropin-path", "setup-script-path",
 		} {
@@ -434,6 +437,9 @@ func appAuditView(app *server.AppState) map[string]any {
 		"env_keys":             sortedMapKeys(app.Env),
 		"systemd_dropin":       contentFingerprint(app.SystemdDropIn),
 		"setup_script":         contentFingerprint(app.SetupScript),
+	}
+	if app.OnDemandTLSAsk != "" {
+		view["on_demand_tls_ask"] = contentFingerprint(app.OnDemandTLSAsk)
 	}
 	for key, value := range deploymentAuditView(app) {
 		view[key] = value

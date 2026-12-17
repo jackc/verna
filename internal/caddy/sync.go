@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -55,9 +56,11 @@ type RouteSyncItem struct {
 	Disposition SyncDisposition
 	Detail      string
 	expected    json.RawMessage
+	dedicated   *dedicatedTarget
 }
 
 type StaleRoute struct {
+	TLS     bool
 	RouteID string
 	Server  string
 }
@@ -114,6 +117,7 @@ func (r routeReference) isTopLevel() bool {
 }
 
 type liveSnapshot struct {
+	rawApps        json.RawMessage
 	appsPresent    bool
 	httpPresent    bool
 	serversPresent bool
@@ -136,7 +140,7 @@ func PlanRouteSync(state *server.ServerState, rootDir string, liveConfig []byte,
 	return buildSyncPlan(state, rootDir, snapshot, prune)
 }
 
-// SyncRoutes reconciles only Verna's reserved route IDs with server state.
+// SyncRoutes reconciles Verna's reserved route and TLS IDs with server state.
 // Every mutation is conditional on an ETag obtained from a fresh /config/
 // read, and conflicting changes are retried a bounded number of times.
 func SyncRoutes(client *ssh.Client, state *server.ServerState, options SyncOptions) (SyncPlan, error) {
@@ -145,7 +149,13 @@ func SyncRoutes(client *ssh.Client, state *server.ServerState, options SyncOptio
 		baseURL: caddyBaseURL,
 	}
 	verifyHealthy := func(appName string, app *server.AppState) error {
-		return verifyActiveDeployment(client, appName, app)
+		if err := verifyActiveDeployment(client, appName, app); err != nil {
+			return err
+		}
+		if app.OnDemandTLSAsk != "" && app.ActiveSlot != "" {
+			return probeSlot(client, StateRoute(options.RootDir, appName, app))
+		}
+		return nil
 	}
 	return syncRoutes(api, state, options, verifyHealthy)
 }
@@ -189,8 +199,18 @@ func syncRoutes(
 	}
 	if options.Prune {
 		initial.Stale = selectedStaleRoutes(initial.Stale, options.PruneRouteIDs)
+		var tlsItems []StaleRoute
 		for _, stale := range initial.Stale {
+			if stale.TLS {
+				tlsItems = append(tlsItems, stale)
+				continue
+			}
 			if err := deleteStaleRoute(api, state, options.RootDir, stale.RouteID); err != nil {
+				return initial, err
+			}
+		}
+		if len(tlsItems) > 0 {
+			if err := pruneTLS(api, state, tlsItems); err != nil {
 				return initial, err
 			}
 		}
@@ -215,7 +235,7 @@ func syncRoutes(
 	}
 	if options.Prune {
 		for _, stale := range initial.Stale {
-			if len(finalSnapshot.routesByID[stale.RouteID]) > 0 {
+			if slices.Contains(finalPlan.Stale, stale) || len(finalSnapshot.routesByID[stale.RouteID]) > 0 {
 				return initial, fmt.Errorf("route sync did not prune confirmed stale route %s", stale.RouteID)
 			}
 		}
@@ -338,11 +358,38 @@ func buildSyncPlan(state *server.ServerState, rootDir string, live liveSnapshot,
 			plan.Blockers = append(plan.Blockers,
 				fmt.Sprintf("route %s appears more than once in live configuration", id))
 		}
+		if app.OnDemandTLSAsk != "" && item.Disposition != SyncAmbiguous && item.Disposition != SyncBlocked {
+			target := dedicatedTarget{serverName: app.CaddyServer, appName: appName}
+			if app.ActiveSlot != "" {
+				target.route = expected
+				target.endpoint = askURL(app.Slots[slotName].Port, app.OnDemandTLSAsk)
+			}
+			_, changes, err := target.plan(state, live)
+			switch {
+			case err != nil:
+				item.Disposition = SyncBlocked
+				item.Detail = err.Error()
+				plan.Blockers = append(plan.Blockers, err.Error())
+			case changes == "":
+				item.Disposition = SyncInSync
+				item.Detail = "on-demand TLS matches state"
+			default:
+				if item.Disposition == SyncInSync {
+					item.Disposition = SyncDrifted
+				}
+				item.Detail = "on-demand TLS: " + changes
+				item.dedicated = &target
+			}
+		}
 		plan.Routes = append(plan.Routes, item)
 	}
 
 	staleIDs := make([]string, 0)
 	for id, refs := range live.routesByID {
+		if id == connectionID || id == policyID || id == askID {
+			plan.Blockers = append(plan.Blockers, fmt.Sprintf("reserved TLS ID %s appears inside an HTTP route", id))
+			continue
+		}
 		if !strings.HasPrefix(id, RouteIDPrefix) || expectedIDs[id] {
 			continue
 		}
@@ -360,6 +407,11 @@ func buildSyncPlan(state *server.ServerState, rootDir string, live liveSnapshot,
 			Server:  live.routesByID[id][0].server,
 		})
 	}
+	tlsItems, _, err := orphanedTLS(state, live, prune)
+	if err != nil {
+		return plan, err
+	}
+	plan.Stale = append(plan.Stale, tlsItems...)
 	sort.Slice(plan.Servers, func(i, j int) bool {
 		return plan.Servers[i].Name < plan.Servers[j].Name
 	})
@@ -420,6 +472,7 @@ func routeForSlot(
 
 	route, err := buildRouteJSON(RouteConfig{
 		AppName:             appName,
+		OnDemandTLSAsk:      app.OnDemandTLSAsk,
 		CaddyServer:         app.CaddyServer,
 		Domains:             app.Domains,
 		Port:                slot.Port,
@@ -484,6 +537,7 @@ func parseLiveSnapshot(data []byte) (liveSnapshot, error) {
 	if err != nil {
 		return snapshot, err
 	}
+	snapshot.rawApps = root["apps"]
 	snapshot.appsPresent = present
 	if !present {
 		return snapshot, nil
@@ -682,6 +736,25 @@ func applyExpectedRoute(
 		}
 		if err := verifyHealthy(appName, state.Apps[appName]); err != nil {
 			return fmt.Errorf("app %s cannot be reconciled: %w", appName, err)
+		}
+
+		if item.dedicated != nil {
+			body, _, err := item.dedicated.plan(state, snapshot)
+			if err != nil {
+				return err
+			}
+			matched, err := api.patchApps(etag, snapshot, body)
+			if err != nil {
+				return fmt.Errorf("repairing on-demand TLS for %s: %w", appName, err)
+			}
+			if matched {
+				return nil
+			}
+			conflicts++
+			if conflicts >= maxSyncConflicts {
+				break
+			}
+			continue
 		}
 
 		if _, exists := snapshot.servers[item.Server]; !exists {

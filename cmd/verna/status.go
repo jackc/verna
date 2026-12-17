@@ -39,6 +39,14 @@ func newStatusCmd() *cobra.Command {
 			fmt.Printf("App:        %s\n", appName)
 			fmt.Printf("Domains:    %s\n", strings.Join(app.Domains, ", "))
 
+			if app.OnDemandTLSAsk != "" {
+				if app.ActiveSlot == "" {
+					fmt.Printf("On-demand TLS: ask %s (pending first deployment)\n", app.OnDemandTLSAsk)
+				} else {
+					fmt.Printf("On-demand TLS: ask %s on port %d\n", app.OnDemandTLSAsk, app.Slots[app.ActiveSlot].Port)
+				}
+			}
+
 			// The systemd unit is derived state, reconciled on deploy. Flag an
 			// app whose stored unit hash doesn't match what this verna version
 			// would render (template changed, or the app predates hash

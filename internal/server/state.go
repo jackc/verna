@@ -84,6 +84,7 @@ type CaddyServerBootstrap struct {
 }
 
 type AppState struct {
+	OnDemandTLSAsk     string               `json:"on_demand_tls_ask,omitempty"`
 	Domains            []string             `json:"domains"`
 	ExecPath           string               `json:"exec_path"`
 	HealthCheckPath    string               `json:"health_check_path"`
@@ -109,6 +110,56 @@ type SlotState struct {
 	Release             string `json:"release,omitempty"`
 	DeployedAt          string `json:"deployed_at,omitempty"`
 	CaddyHandleTemplate string `json:"caddy_handle_template,omitempty"`
+}
+
+// An on-demand app's domains list the names that must pass approval.
+// Older clients ignore new keys but require domains to be an array.
+// Use an object for this mode so they fail before mutating Caddy or state.
+type requiredDomains struct {
+	Required []string `json:"required"`
+}
+
+// appFields avoids calling the JSON methods recursively.
+type appFields AppState
+
+func (a AppState) MarshalJSON() ([]byte, error) {
+	if a.OnDemandTLSAsk == "" {
+		return json.Marshal(appFields(a))
+	}
+	if len(a.Domains) == 0 {
+		return nil, fmt.Errorf("on-demand TLS requires at least one domain")
+	}
+	return json.Marshal(struct {
+		appFields
+		Domains requiredDomains `json:"domains"`
+	}{appFields(a), requiredDomains{Required: a.Domains}})
+}
+
+func (a *AppState) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		appFields
+		Domains json.RawMessage `json:"domains"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if len(wire.Domains) > 0 && wire.Domains[0] == '{' {
+		var names requiredDomains
+		if err := json.Unmarshal(wire.Domains, &names); err != nil {
+			return err
+		}
+		if wire.OnDemandTLSAsk == "" || len(names.Required) == 0 {
+			return fmt.Errorf("on-demand domains require an ask path and at least one required domain")
+		}
+		wire.appFields.Domains = names.Required
+	} else if len(wire.Domains) > 0 {
+		// Also read the original array form written by pre-release clients.
+		if err := json.Unmarshal(wire.Domains, &wire.appFields.Domains); err != nil {
+			return fmt.Errorf("decoding domains: %w", err)
+		}
+	}
+	*a = AppState(wire.appFields)
+	return nil
 }
 
 // EffectiveCaddyHandleTemplate returns the Caddy handle template for the given slot.

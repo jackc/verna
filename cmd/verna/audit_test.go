@@ -429,6 +429,10 @@ func TestAuditDetailsExcludeSecretsAndLocalPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cmd.Flags().String("on-demand-tls-ask", "", "")
+	if err := cmd.Flags().Set("on-demand-tls-ask", "/internal/private-ask"); err != nil {
+		t.Fatal(err)
+	}
 	secret := "DO_NOT_RECORD_DATABASE_PASSWORD"
 	stateJSON := `{
 		"revision": 8,
@@ -436,6 +440,7 @@ func TestAuditDetailsExcludeSecretsAndLocalPaths(t *testing.T) {
 		"apps": {
 			"myapp": {
 				"domains": ["example.com"],
+				"on_demand_tls_ask": "/internal/private-ask",
 				"exec_path": "bin/app",
 				"exec_args": ["--password", "` + secret + `"],
 				"health_check_path": "/health",
@@ -470,6 +475,7 @@ func TestAuditDetailsExcludeSecretsAndLocalPaths(t *testing.T) {
 	text := string(encoded)
 	for _, forbidden := range []string{
 		secret,
+		"/internal/private-ask",
 		"/tmp/private-dropin.conf",
 		"/home/ci/secret-setup.sh",
 		"--password",
@@ -479,6 +485,13 @@ func TestAuditDetailsExcludeSecretsAndLocalPaths(t *testing.T) {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("audit event leaked %q:\n%s", forbidden, text)
 		}
+	}
+	if !strings.Contains(text, "on-demand-tls-ask") || !strings.Contains(text, hashString("/internal/private-ask")) {
+		t.Fatal("missing changed field or ask fingerprint")
+	}
+	state.Apps["myapp"].OnDemandTLSAsk = ""
+	if _, exists := appAuditView(state.Apps["myapp"])["on_demand_tls_ask"]; exists {
+		t.Fatal("fixed-domain app has an empty ask fingerprint")
 	}
 	if !strings.Contains(text, "DATABASE_URL") {
 		t.Fatalf("environment key name missing from safe details:\n%s", text)

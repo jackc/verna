@@ -124,3 +124,15 @@ func TestCommitRouteSwitchReportsCleanupFailureAfterRouteRestoration(t *testing.
 		}
 	}
 }
+
+func TestCommitRouteSwitchSkipsHostChangesOnRouteFailure(t *testing.T) {
+	rejected := errors.New("Caddy rejected the route")
+	err := CommitRouteSwitch(RouteConfig{Domains: []string{"new.example.com"}}, RouteConfig{Domains: []string{"old.example.com"}},
+		func(RouteConfig) error { return rejected },
+		func() error { t.Fatal("ran host changes after Caddy failed"); return nil },
+		func() error { t.Fatal("unexpected cleanup before switch"); return nil },
+	)
+	if !errors.Is(err, rejected) {
+		t.Fatalf("expected Caddy failure, got %v", err)
+	}
+}

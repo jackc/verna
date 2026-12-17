@@ -58,6 +58,28 @@ The deploy command takes a pre-built `.tar.gz` file as its argument. The build s
 ### Caddy handle template
 Caddy routing is controlled via a handle template file read locally by the verna client during deploy (`--caddy-handle-template-path` flag on `deploy`, default `deploy/caddy-handle-template.json`, env `VERNA_CADDY_HANDLE_TEMPLATE_PATH`). The template is a Go `text/template` producing the JSON `handle` array with `{{.Dial}}` and `{{.SlotDir}}` variables. If the template file doesn't exist locally, the user is prompted to create one from a preset (proxy, static-proxy, spa-proxy). Each deploy writes the template to `.verna/caddy-handle-template.json` in the release directory and stores it per-slot in `verna.json`, so rollback restores the previous deployment's routing config.
 
+### On-demand TLS
+`--on-demand-tls-ask` on `app init` or `app config set` reserves a dedicated
+Verna-created HTTP server on a single-app Caddy 2.8+ instance. Validate
+ownership before app provisioning. Until the first healthy deployment,
+the app has no public route. The HTTPS catch-all blocks the ask path
+before the handle template runs and leaves HTTP to Caddy's redirect.
+
+`internal/caddy/ask.go` probes the slot directly for every required domain
+(2xx) and one random unknown name (403 or 404). Deploy, rollback, live
+path/domain updates, and sync repairs use the same checks. In
+`ondemand.go`, the route, loopback permission endpoint, automation policy,
+and TLS connection policy change together under an ETag on `/config/apps`.
+During mixed `config set` operations, run setup and systemd work inside
+the switch callback, after Caddy accepts the update. App deletion requires
+successful cleanup. Only configured ask paths get audit fingerprints.
+
+On-demand apps store `on_demand_tls_ask` and `domains.required` in state.
+The object form prevents clients expecting a fixed array from silently
+dropping the setting. Disabling restores the array. For local HTTPS
+tests set `VERNA_TEST_CADDY_BIN` to a Caddy executable and run
+`go test -run TestLiveCaddyOnDemand ./internal/caddy`.
+
 ### `.verna` directory
 Verna-managed files within a release/slot directory are stored under a `.verna/` subdirectory to avoid name collisions with artifact contents. This includes:
 - `.verna/env/runtime.env` — systemd EnvironmentFile with PORT and user-defined env vars
@@ -80,13 +102,13 @@ Users extend/override the unit via a drop-in (`app config set --systemd-dropin-p
 Value quoting in `internal/server/env.go` targets systemd's env-file parser, which keeps the backslash of any escape it doesn't recognize — so `%q`-style escaping would deliver a literal `\t`. Only systemd's own specials (`"`, `\`, `` ` ``, `$`) are backslash-escaped; everything else, tabs and control characters included, is written literally inside double quotes. Whether a value is quoted at all is decided by an allowlist (`envValueSafe`), so characters inert to systemd but not to a shell sourcing the file are still quoted.
 
 ### Caddy lifecycle state
-`verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`; Verna continues to manage only its reserved `verna_*` routes through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records; app init immediately persists a newly bootstrapped server and its listeners before adding a route.
+`verna.json` records Caddy installation ownership separately from route authority. Missing lifecycle state migrates to `external`. Verna manages its reserved routes and on-demand TLS objects through the admin API. `server caddy status` is read-only and compares desired state, the last successful installation receipt, the selected binary, and `/proc/<MainPID>/exe`. Caddy HTTP servers have separate provenance records. App init immediately persists a newly bootstrapped server and its listeners before adding a route.
 
 `server caddy install --source package` owns the stock lifecycle. It installs the official stable Cloudsmith apt repository and package, selects the upstream `caddy-api.service`, and writes the additive `/etc/apt/apt.conf.d/52verna-caddy` policy that enables daily unattended updates and allows the Caddy origin. Existing external installations block install until explicit package adoption. Desired state is persisted before host mutation; the installed receipt is written only after package, service, admin API, selected/running digest, repository, scheduler, timer, and origin verification all pass. `server caddy upgrade` reapplies the current package candidate. The legacy `server install-caddy` static installer no longer exists.
 
 `server caddy install --source binary --binary <path>` installs a BYO build transactionally on top of the package scaffolding. Custom artifacts are SHA-256-addressed under `/usr/local/lib/verna/caddy`, selected through the package-documented diversion/alternatives layout, and validated as the Caddy service user with its running environment against a complete admin-API snapshot. Activation verifies the complete post-restart config plus selected/running digests; any activation or receipt failure restores the previous alternative and loads the recovery snapshot when resume did not preserve it. If resume cannot bring up the API, the autosave path discovered from filtered `caddy environ` output is restored first. `upgrade --binary` uses the same path; `server caddy rollback [--force]` selects the previous retained artifact. Lifecycle mutations hold an SSH-session-backed remote `flock`. Package/custom adoption and custom-to-package transitions accept only the official API unit and documented alternatives layout.
 
-`server caddy sync` treats state as desired route configuration. It performs a full read/classification before mutation, refuses other-slot ambiguity, health-checks state-declared active deployments, and changes only exact expected route IDs. A missing server is bootstrapped only from a Verna-owned provenance record. Mutations use Caddy ETags with `If-Match` and bounded HTTP 412 retries. Stale reserved IDs are deleted only with explicit `--prune` confirmation.
+`server caddy sync` treats state as desired route and on-demand TLS configuration. It performs a full read/classification before mutation, refuses other-slot ambiguity, health-checks state-declared active deployments, and changes only the expected route and TLS objects. A missing server is bootstrapped only from a Verna-owned provenance record. Mutations use Caddy ETags with `If-Match` and bounded HTTP 412 retries. Stale reserved IDs are deleted only with explicit `--prune` confirmation.
 
 ### CLI
 Built with `github.com/spf13/cobra`. Commands: `server init`, `server doctor`,

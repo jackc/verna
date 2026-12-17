@@ -1344,4 +1344,95 @@ exec /usr/bin/caddy.default "$@"
 		// The drop-in directory left in place by SystemdDropIn is removed too.
 		runOnServer(t, fmt.Sprintf("test ! -e /etc/systemd/system/%s@.service.d", testAppName))
 	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("OnDemandTLS", testOnDemandTLS)
+}
+
+func testOnDemandTLS(t *testing.T) {
+	const ask = "/internal/tls-ask"
+	const endpoint = "http://localhost:2019/id/verna_on_demand_tls_ask"
+	app := func(args ...string) string {
+		t.Helper()
+		return runVernaOK(t, append([]string{"app", "--app", testAppName}, args...)...)
+	}
+	noTLS := func() {
+		t.Helper()
+		for _, id := range []string{"ask", "policy", "connection"} {
+			runOnServer(t, `test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:2019/id/verna_on_demand_tls_`+id+`)" = 404`)
+		}
+	}
+	out := app("init", "--domain", testDomain, "--exec-path", "testapp", "--on-demand-tls-ask", ask)
+	ports := regexp.MustCompile(`(?m)(?:Blue|Green) port:\s+(\d+)`).FindAllStringSubmatch(out, -1)
+	if len(ports) != 2 {
+		t.Fatal(out)
+	}
+	noTLS()
+	if got := app("status"); !strings.Contains(got, "pending first deployment") {
+		t.Fatal(got)
+	}
+	verify := func(slot int) {
+		t.Helper()
+		port := ports[slot][1]
+		if got := runOnServer(t, "curl -sf "+endpoint); !strings.Contains(got, "127.0.0.1:"+port+ask) {
+			t.Fatal(got)
+		}
+		if got := runOnServer(t, "curl -sf http://localhost:2019/id/verna_"+testAppName); !strings.Contains(got, "127.0.0.1:"+port) {
+			t.Fatal(got)
+		}
+	}
+	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	verify(0)
+	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
+	verify(1)
+	app("rollback")
+	verify(0)
+	// The default handler returns 200 for every name. A missing endpoint
+	// and a refused platform domain must both leave the original setup intact.
+	runVernaFail(t, "app", "--app", testAppName, "config", "set", "--on-demand-tls-ask", "/missing")
+	// A rejected Caddy change must precede all setup, installation, and
+	// restart work, including when several settings change together.
+	script := filepath.Join(tmpDir, "must-not-run.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ntouch \"$VERNA_APP_DIR/shared/unexpected-setup\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dropIn := filepath.Join(tmpDir, "must-not-install.conf")
+	if err := os.WriteFile(dropIn, []byte("[Service]\nCPUWeight=200\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hostState := func() string {
+		t.Helper()
+		return runOnServer(t, fmt.Sprintf(`set -e
+test ! -e %[1]s/apps/%[2]s/shared/unexpected-setup
+test ! -e /etc/systemd/system/%[2]s@.service.d/50-verna-user.conf
+sha256sum %[1]s/verna.json /etc/systemd/system/%[2]s@.service
+systemctl show -p InvocationID --value %[2]s@blue.service`, vernaRootDir, testAppName))
+	}
+	before := hostState()
+	_, stderr := runVernaFail(t, "app", "--app", testAppName, "config", "set", "--domain", "denied.example.com",
+		"--memory-max", "512M", "--systemd-dropin-path", dropIn, "--setup-script-path", script)
+	if !strings.Contains(stderr, "TLS ask must approve") {
+		t.Fatalf("unexpected failure: %s", stderr)
+	}
+	if after := hostState(); before != after {
+		t.Fatalf("failed Caddy check changed host or state: before %q after %q", before, after)
+	}
+	verify(0)
+	if got := app("config", "get", "on-demand-tls-ask"); strings.TrimSpace(got) != ask {
+		t.Fatal(got)
+	}
+	runOnServer(t, `curl -sf -X PATCH -H 'Content-Type: application/json' -d '"http://127.0.0.1:1/old"' `+endpoint+"/endpoint")
+	if out := runVernaOK(t, "server", "caddy", "sync", "--dry-run"); !strings.Contains(out, "verna_on_demand_tls_ask") {
+		t.Fatal(out)
+	}
+	runVernaOK(t, "server", "caddy", "sync")
+	verify(0)
+	app("config", "set", "--on-demand-tls-ask", "")
+	noTLS()
+	app("config", "set", "--on-demand-tls-ask", ask)
+	verify(0)
+	app("delete", "--yes")
+	noTLS()
 }

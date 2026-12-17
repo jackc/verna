@@ -95,6 +95,7 @@ const defaultCaddyHandleTemplatePath = "deploy/caddy-handle-template.json"
 func newAppInitCmd() *cobra.Command {
 	var (
 		domains            []string
+		askPath            string
 		execPath           string
 		healthCheckPath    string
 		healthCheckTimeout int
@@ -127,6 +128,10 @@ func newAppInitCmd() *cobra.Command {
 			// Validate domains.
 			if len(domains) == 0 {
 				return fmt.Errorf("at least one --domain is required")
+			}
+
+			if err := caddy.ValidateAskPath(askPath); err != nil {
+				return err
 			}
 
 			// Validate exec path.
@@ -166,6 +171,53 @@ func newAppInitCmd() *cobra.Command {
 			// Check for duplicate app.
 			if _, exists := state.Apps[appName]; exists {
 				return fmt.Errorf("app %q already exists", appName)
+			}
+
+			if err := caddy.CheckAppExclusivity(state, appName, askPath != ""); err != nil {
+				return err
+			}
+			if askPath != "" {
+				if err := caddy.CheckOnDemandSupport(client); err != nil {
+					return err
+				}
+			}
+
+			// Resolve ownership and reject incompatible dedicated servers
+			// before creating directories, a user, or a systemd unit.
+			fmt.Println("Resolving Caddy server...")
+			serverName, serverCreated, err := caddy.ResolveCaddyServer(client, caddyServer)
+			if err != nil {
+				return fmt.Errorf("resolving Caddy server: %w", err)
+			}
+			if state.CaddyServers == nil {
+				state.CaddyServers = make(map[string]*server.CaddyServerState)
+			}
+			if serverCreated {
+				bootstrap := caddy.DefaultServerBootstrap()
+				state.CaddyServers[serverName] = &server.CaddyServerState{
+					CreatedByVerna: true,
+					Bootstrap: &server.CaddyServerBootstrap{
+						Listen: bootstrap.Listen,
+					},
+				}
+				// Persist ownership while the new server is still empty. If the
+				// write fails, remove it so a later migration cannot mistake it
+				// for administrator-owned configuration.
+				if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
+					if cleanupErr := caddy.DeleteServer(client, serverName); cleanupErr != nil {
+						return fmt.Errorf("recording newly created Caddy server: %w (also failed to remove it: %v)", err, cleanupErr)
+					}
+					return fmt.Errorf("recording newly created Caddy server: %w", err)
+				}
+			} else if _, recorded := state.CaddyServers[serverName]; !recorded {
+				state.CaddyServers[serverName] = &server.CaddyServerState{
+					CreatedByVerna: false,
+				}
+			}
+			if askPath != "" {
+				if err := caddy.CheckDedicatedServer(client, state, appName, serverName); err != nil {
+					return err
+				}
 			}
 
 			// Allocate ports.
@@ -219,53 +271,26 @@ func newAppInitCmd() *cobra.Command {
 				return err
 			}
 
-			// Configure Caddy route.
-			fmt.Println("Configuring Caddy route...")
-			serverName, serverCreated, err := caddy.ResolveCaddyServer(client, caddyServer)
-			if err != nil {
-				return fmt.Errorf("resolving Caddy server: %w", err)
-			}
-			if state.CaddyServers == nil {
-				state.CaddyServers = make(map[string]*server.CaddyServerState)
-			}
-			if serverCreated {
-				bootstrap := caddy.DefaultServerBootstrap()
-				state.CaddyServers[serverName] = &server.CaddyServerState{
-					CreatedByVerna: true,
-					Bootstrap: &server.CaddyServerBootstrap{
-						Listen: bootstrap.Listen,
-					},
+			if askPath == "" {
+				fmt.Println("Configuring Caddy route...")
+				if err := caddy.EnsureServerRoutes(client, serverName); err != nil {
+					return fmt.Errorf("ensuring Caddy routes: %w", err)
 				}
-				// Persist ownership while the new server is still empty. If the
-				// write fails, remove it so a later migration cannot mistake it
-				// for administrator-owned configuration.
-				if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
-					if cleanupErr := caddy.DeleteServer(client, serverName); cleanupErr != nil {
-						return fmt.Errorf("recording newly created Caddy server: %w (also failed to remove it: %v)", err, cleanupErr)
-					}
-					return fmt.Errorf("recording newly created Caddy server: %w", err)
+				if err := caddy.AddAppRoute(client, caddy.RouteConfig{
+					AppName:             appName,
+					CaddyServer:         serverName,
+					Domains:             domains,
+					Port:                bluePort,
+					CaddyHandleTemplate: caddy.DefaultHandleTemplate,
+				}); err != nil {
+					return fmt.Errorf("adding Caddy route: %w", err)
 				}
-			} else if _, recorded := state.CaddyServers[serverName]; !recorded {
-				state.CaddyServers[serverName] = &server.CaddyServerState{
-					CreatedByVerna: false,
-				}
-			}
-			if err := caddy.EnsureServerRoutes(client, serverName); err != nil {
-				return fmt.Errorf("ensuring Caddy routes: %w", err)
-			}
-			if err := caddy.AddAppRoute(client, caddy.RouteConfig{
-				AppName:             appName,
-				CaddyServer:         serverName,
-				Domains:             domains,
-				Port:                bluePort,
-				CaddyHandleTemplate: caddy.DefaultHandleTemplate,
-			}); err != nil {
-				return fmt.Errorf("adding Caddy route: %w", err)
 			}
 
 			// Register app in state.
 			state.NextPort += 2
 			state.Apps[appName] = &server.AppState{
+				OnDemandTLSAsk:     askPath,
 				Domains:            domains,
 				ExecPath:           execPath,
 				HealthCheckPath:    healthCheckPath,
@@ -287,8 +312,10 @@ func newAppInitCmd() *cobra.Command {
 
 			// Write updated state.
 			if err := stateLock.WriteState(defaultRootDir, state, newStateMetadata()); err != nil {
-				if cleanupErr := caddy.DeleteAppRoute(client, appName); cleanupErr != nil {
-					return fmt.Errorf("writing server state: %w (also failed to remove the unrecorded Caddy route: %v)", err, cleanupErr)
+				if askPath == "" {
+					if cleanupErr := caddy.DeleteAppRoute(client, appName); cleanupErr != nil {
+						return fmt.Errorf("writing server state: %w (also failed to remove the unrecorded Caddy route: %v)", err, cleanupErr)
+					}
 				}
 				return fmt.Errorf("writing server state: %w", err)
 			}
@@ -302,6 +329,7 @@ func newAppInitCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&askPath, "on-demand-tls-ask", "", "private permission path for on-demand TLS on a dedicated Caddy instance")
 	cmd.Flags().StringArrayVar(&domains, "domain", nil, "domain name for the app (repeatable, at least one required)")
 	cmd.Flags().StringVar(&execPath, "exec-path", "", "relative path to executable in artifact directory (e.g. bin/myapp)")
 	cmd.MarkFlagRequired("exec-path")
@@ -372,6 +400,14 @@ func newAppDeleteCmd() *cobra.Command {
 				}
 			}
 
+			// Keep the app and its state intact if Caddy cleanup fails.
+			dedicated := state.Apps[appName].OnDemandTLSAsk != ""
+			if dedicated {
+				if err := caddy.DeleteDedicatedRoute(client, state, appName); err != nil {
+					return fmt.Errorf("removing on-demand TLS and route: %w", err)
+				}
+			}
+
 			// Stop systemd services (ignore errors — may not be running).
 			fmt.Println("Stopping services...")
 			client.Run(fmt.Sprintf("systemctl stop %s@blue.service %s@green.service", appName, appName))
@@ -390,9 +426,11 @@ func newAppDeleteCmd() *cobra.Command {
 			}
 
 			// Remove Caddy route (ignore errors — route may not exist).
-			fmt.Println("Removing Caddy route...")
-			if err := caddy.DeleteAppRoute(client, appName); err != nil {
-				fmt.Printf("  Warning: could not remove Caddy route: %v\n", err)
+			if !dedicated {
+				fmt.Println("Removing Caddy route...")
+				if err := caddy.DeleteAppRoute(client, appName); err != nil {
+					fmt.Printf("  Warning: could not remove Caddy route: %v\n", err)
+				}
 			}
 
 			// Remove app directory.

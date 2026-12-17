@@ -1,12 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -502,5 +504,53 @@ func TestMultipleAppsPreserved(t *testing.T) {
 	}
 	if _, ok := parsed.Apps["app2"]; !ok {
 		t.Error("app2 missing after round-trip")
+	}
+}
+
+func TestOnDemandStateRejectsLegacyReaders(t *testing.T) {
+	// Mirror the field that v0.8.0 decodes, ignoring all new fields.
+	var legacy struct {
+		Apps map[string]struct {
+			Domains []string `json:"domains"`
+		} `json:"apps"`
+	}
+	state := NewServerState()
+	state.Apps["hub"] = &AppState{
+		Domains:        []string{"hub.example.com", "other.example.com"},
+		OnDemandTLSAsk: "/internal/tls-ask",
+		ExecPath:       "bin/hub",
+		ActiveSlot:     "blue",
+		Slots:          map[string]SlotState{"blue": {Port: 18001}},
+	}
+	data, err := Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if err := json.Unmarshal(data, &legacy); !errors.As(err, &typeErr) || !strings.HasSuffix(typeErr.Field, "domains") {
+		t.Fatalf("legacy reader should reject on-demand domains, got %v", err)
+	}
+	parsed, err := Parse(data)
+	if err != nil || !reflect.DeepEqual(parsed.Apps["hub"], state.Apps["hub"]) {
+		t.Fatalf("on-demand round trip: %v, %s", err, data)
+	}
+	parsed.Apps["hub"].OnDemandTLSAsk = ""
+	data, err = Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil || !reflect.DeepEqual(legacy.Apps["hub"].Domains, state.Apps["hub"].Domains) {
+		t.Fatalf("fixed-domain format was not restored: %v, %s", err, data)
+	}
+}
+
+func TestOnDemandDomainFormatRequiresPermission(t *testing.T) {
+	for _, input := range []string{
+		`{"apps":{"hub":{"domains":{"required":["hub.example.com"]}}}}`,
+		`{"apps":{"hub":{"domains":{"required":[]},"on_demand_tls_ask":"/ask"}}}`,
+	} {
+		if _, err := Parse([]byte(input)); err == nil {
+			t.Fatalf("accepted %s", input)
+		}
 	}
 }

@@ -32,6 +32,33 @@ an unmatched start denotes an interrupted client with an unknown outcome.
 and JSON/follow output, while journald retention and tamper-resistance remain
 host policy.
 
+### On-demand TLS for a dedicated Caddy instance
+
+An app can opt in with `--on-demand-tls-ask /internal/tls-ask` at init
+or with `app config set`. The path is stored in `on_demand_tls_ask`.
+An empty setting restores fixed-domain routing. Caddy's permission is
+instance-wide, so this mode requires one app and one Verna-created HTTP
+server with the default listeners. Enabling it checks the running Caddy
+version (2.8+) and HTTP permission module.
+
+Until the first healthy deployment the server has no app route or TLS
+policy. All names, including the required `--domain` entries, use the
+same permission check. A TLS connection policy enables HTTPS and a
+protocol matcher leaves plaintext requests to Caddy's redirect. Public
+requests for the ask path receive a 404 before the app template runs.
+
+Deploy, rollback, live path or domain changes, and sync repairs verify
+each configured domain (2xx) and a random name under `example.invalid`
+(403 or 404). Verna switches the route, permission, and policies in one
+conditional Caddy update. It compensates for a failed state write before
+stopping the target. Sync reports drift and prunes confirmed orphaned
+TLS objects together. Deletion requires successful Caddy cleanup.
+
+Dedicated server validation precedes app provisioning. Mixed configuration
+changes apply Caddy first so a rejected route cannot leave an unrecorded
+systemd change or run a setup script. On-demand state uses `domains.required`
+to prevent older clients from rewriting it as fixed-domain routing.
+
 ## Remaining work
 
 ### 1. Active release pointer

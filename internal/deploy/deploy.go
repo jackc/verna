@@ -170,6 +170,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	// state. The old slot remains running until both operations succeed.
 	fmt.Printf("  Switching traffic to %s (port %d)...\n", targetSlot, targetPort)
 	routeCfg := caddy.RouteConfig{
+		OnDemandTLSAsk:      app.OnDemandTLSAsk,
 		AppName:             cfg.AppName,
 		CaddyServer:         app.CaddyServer,
 		Domains:             app.Domains,
@@ -177,22 +178,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		CaddyHandleTemplate: cfg.CaddyHandleTemplate,
 		SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, targetSlot),
 	}
-	previousSlot := activeSlot
-	if previousSlot == "" {
-		previousSlot = "blue"
-	}
-	previousRouteCfg := caddy.RouteConfig{
-		AppName:             cfg.AppName,
-		CaddyServer:         app.CaddyServer,
-		Domains:             app.Domains,
-		Port:                app.Slots[previousSlot].Port,
-		CaddyHandleTemplate: app.EffectiveCaddyHandleTemplate(previousSlot),
-		SlotDir:             fmt.Sprintf("%s/slots/%s", appDir, previousSlot),
-	}
-	if activeSlot == "" {
-		previousRouteCfg.CaddyHandleTemplate = caddy.DefaultHandleTemplate
-	}
-
+	previousRouteCfg := caddy.StateRoute(cfg.RootDir, cfg.AppName, app)
 	previousTargetState := app.Slots[targetSlot]
 	previousLastModifiedBy := cfg.State.LastModifiedBy
 	persist := func() error {
@@ -220,15 +206,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		}
 		return errors.Join(cleanupErrors...)
 	}
-	if err := caddy.CommitRouteSwitch(
-		routeCfg,
-		previousRouteCfg,
-		func(route caddy.RouteConfig) error {
-			return caddy.UpdateAppRoute(cfg.Client, route)
-		},
-		persist,
-		cleanupTarget,
-	); err != nil {
+	if err := caddy.CommitAppSwitch(cfg.Client, cfg.State, routeCfg, previousRouteCfg, persist, cleanupTarget); err != nil {
 		return nil, err
 	}
 

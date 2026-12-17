@@ -22,6 +22,8 @@ const caddyAdminAddr = "127.0.0.1:2019"
 const caddyBaseURL = "http://localhost:2019"
 
 type RouteConfig struct {
+	OnDemandTLSAsk      string
+	Pending             bool // No public route until the first healthy on-demand deployment.
 	AppName             string
 	CaddyServer         string
 	Domains             []string
@@ -331,6 +333,26 @@ func buildRouteJSON(cfg RouteConfig) ([]byte, error) {
 		"handle": json.RawMessage(handleJSON),
 	}
 
+	if cfg.OnDemandTLSAsk != "" {
+		if err := ValidateAskPath(cfg.OnDemandTLSAsk); err != nil {
+			return nil, err
+		}
+		// Caddy appends its automatic redirect after the catch-all. Leave
+		// plaintext requests for that redirect, and keep the permission
+		// endpoint private even with the default proxy template.
+		route["match"] = []map[string]any{{"protocol": "https"}}
+		route["handle"] = []any{map[string]any{
+			"handler": "subroute",
+			"routes": []any{
+				map[string]any{
+					"match":    []any{map[string]any{"path": []string{cfg.OnDemandTLSAsk, cfg.OnDemandTLSAsk + "/*"}}},
+					"handle":   []any{map[string]any{"handler": "static_response", "status_code": 404}},
+					"terminal": true,
+				},
+				map[string]any{"handle": json.RawMessage(handleJSON)},
+			},
+		}}
+	}
 	return json.Marshal(route)
 }
 
