@@ -142,7 +142,8 @@ func ValidateResourceValue(v string) error {
 	return nil
 }
 
-const servicePolicy = `# Resources
+func servicePolicy(removeIPC string) string {
+	return `# Resources
 LimitNOFILE=65536
 TasksMax=4096
 {{- if .MemoryMax}}
@@ -170,13 +171,14 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-RemoveIPC=yes
+RemoveIPC=` + removeIPC + `
 CapabilityBoundingSet=
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 UMask=0077
 ReadWritePaths={{.RootDir}}/apps/{{.AppName}}/shared`
+}
 
 var templateUnitTmpl = template.Must(template.New("unit").Parse(`[Unit]
 Description={{.AppName}} (%i)
@@ -197,7 +199,7 @@ RestartSec=2
 TimeoutStopSec=30
 SyslogIdentifier={{.AppName}}-%i
 
-` + servicePolicy + `
+` + servicePolicy("yes") + `
 
 [Install]
 WantedBy=multi-user.target

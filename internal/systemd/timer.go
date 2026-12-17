@@ -39,7 +39,7 @@ func ValidateTimer(job server.Timer) error {
 	return nil
 }
 
-const jobService = `[Unit]
+var jobService = `[Unit]
 Description={{.AppName}} scheduled job {{.Name}}
 After=network.target
 ConditionPathExists={{.Dir}}/.verna/env/runtime.env
@@ -55,7 +55,7 @@ ExecStart={{.Command}}
 TimeoutStopSec=30
 SyslogIdentifier={{.Base}}
 
-` + servicePolicy + "\n"
+` + servicePolicy("yes") + "\n"
 
 const jobTimer = `[Unit]
 Description={{.AppName}} schedule for {{.Name}}

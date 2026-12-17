@@ -112,6 +112,7 @@ func TestUnpackRelease(t *testing.T) {
 		name, link, wantError string
 	}{
 		{"internal link", "bin/app", ""},
+		{"staging name", "../release/bin/app", "realpath:"},
 		{"outside link", "../artifact.tar.gz", "outside release"},
 		{"absolute link", "/tmp", "absolute symlink"},
 		{"metadata", "", "reserved"},
@@ -126,6 +127,7 @@ func TestUnpackRelease(t *testing.T) {
 				{Name: "./", Typeflag: tar.TypeDir, Mode: 0777},
 				{Name: "bin/", Typeflag: tar.TypeDir, Mode: 0700},
 				{Name: "bin/app", Mode: 0700},
+				{Name: "bin/alias", Typeflag: tar.TypeSymlink, Linkname: "../bin/app"},
 				{Name: "private", Mode: 0600},
 				{Name: "public", Mode: 0666},
 				{Name: "executable", Mode: 06777},
@@ -168,7 +170,7 @@ func TestUnpackRelease(t *testing.T) {
 				t.Fatalf("unpack: %v: %s", err, out)
 			}
 			for path, want := range map[string]os.FileMode{
-				".": 0755, "bin": 0755, "bin/app": 0755, "link": 0755,
+				".": 0755, "bin": 0755, "bin/app": 0755, "link": 0755, "bin/alias": 0755,
 				"private": 0644, "public": 0644, "executable": 0755,
 			} {
 				info, err := os.Stat(filepath.Join(dest, path))

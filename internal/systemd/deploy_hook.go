@@ -13,6 +13,7 @@ const hookMarker = "# Verna deploy hook"
 
 // The ':' prefix suppresses systemd's environment expansion. There is no
 // shell, install target, restart policy or condition that could skip execution.
+// RemoveIPC affects the whole account, which may also run unrelated services.
 var deployHookTemplate = template.Must(template.New("deploy-hook").Parse(hookMarker + `
 [Unit]
 Description={{.AppName}} deploy hook (%i)
@@ -34,7 +35,7 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier={{.AppName}}-deploy-hook-%i
 
-` + servicePolicy + "\n"))
+` + servicePolicy("no") + "\n"))
 
 var hookUsername = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.-]*$`)
 

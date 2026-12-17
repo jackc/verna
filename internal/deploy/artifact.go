@@ -42,7 +42,8 @@ const unpackRelease = `set -eu
 dest=$1
 stage=$(mktemp -d "${dest%/*}/.unpack.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-tree=$stage/release
+# Keep the final basename so links cannot depend on a temporary tree name.
+tree=$stage/${dest##*/}
 mkdir "$tree"
 cat > "$stage/artifact.tar.gz"
 tar --no-same-owner --same-permissions -xzf "$stage/artifact.tar.gz" -C "$tree"

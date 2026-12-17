@@ -678,7 +678,9 @@ installs a oneshot unit, finishes any pending root setup script, then runs
 the hook **before starting the target app**. Its working
 directory is the incoming release. It gets the target's `runtime.env`,
 `PORT`, `VERNA_APP` and `VERNA_SLOT`, plus the app's built-in sandbox and
-resource limits. The web unit's custom drop-in applies only to the web
+resource limits. Hooks set `RemoveIPC=no` so that stopping a hook does
+not request cleanup of IPC objects belonging to other processes running
+under the same account. The web unit's custom drop-in applies only to the web
 service. `verna app status` shows the configured unit and reports any hook
 still running.
 

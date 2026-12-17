@@ -21,7 +21,7 @@ func TestDeployHookUnit(t *testing.T) {
 		"Environment=VERNA_APP=demo", "Environment=VERNA_SLOT=%i",
 		`ExecStart=:"/var/lib/verna/apps/demo/slots/%i/bin/migrate %%i" "" "a b" "$PORT %%i\"\\" "\nUser=root"`,
 		"StandardOutput=journal", "StandardError=journal", "SyslogIdentifier=demo-deploy-hook-%i",
-		"MemoryMax=512M", "CPUQuota=150%",
+		"MemoryMax=512M", "CPUQuota=150%", "RemoveIPC=no",
 	} {
 		if !strings.Contains(unit, "\n"+want+"\n") {
 			t.Errorf("missing %q in unit:\n%s", want, unit)
@@ -33,8 +33,13 @@ func TestDeployHookUnit(t *testing.T) {
 	}
 	_, policy, _ := strings.Cut(web, "# Resources")
 	policy, _, _ = strings.Cut(policy, "[Install]")
-	if !strings.Contains(unit, strings.TrimSpace(policy)) {
-		t.Fatal("deploy hook must use the app policy")
+	if !strings.Contains(policy, "RemoveIPC=yes") {
+		t.Fatal("web service must retain IPC cleanup")
+	}
+	_, hookPolicy, _ := strings.Cut(unit, "# Resources")
+	wantPolicy := strings.Replace(policy, "RemoveIPC=yes", "RemoveIPC=no", 1)
+	if strings.TrimSpace(hookPolicy) != strings.TrimSpace(wantPolicy) {
+		t.Fatal("deploy hook policy should differ only in IPC cleanup")
 	}
 	for _, unwanted := range []string{"Restart=", "RemainAfterExit=", "Condition", "[Install]", "slots/active", "bin/web", "\nUser=root"} {
 		if strings.Contains(unit, unwanted) {
@@ -147,7 +152,7 @@ func TestDeployHookUser(t *testing.T) {
 		cfg := DeployHookConfig(base, name)
 		unit, err := renderDeployHook(cfg, "migrate", nil)
 		if err != nil || !strings.Contains(unit, "\nUser="+name+"\n") || strings.Contains(unit, "\nGroup=") ||
-			!strings.Contains(unit, "ReadWritePaths=/var/lib/verna/apps/demo/shared") || !strings.Contains(unit, "MemoryMax=512M") {
+			!strings.Contains(unit, "\nRemoveIPC=no\n") || !strings.Contains(unit, "ReadWritePaths=/var/lib/verna/apps/demo/shared") || !strings.Contains(unit, "MemoryMax=512M") {
 			t.Fatalf("hook as %q: %v\n%s", name, err, unit)
 		}
 	}
