@@ -1,89 +1,92 @@
-# Verna Roadmap
+# Verna roadmap
 
-This is the single plan for Verna. `README.md` documents implemented behavior;
-Git history preserves the detailed implementation record.
+**Next feature — active release pointer.** Scheduled jobs depend on it.
+The deploy hook, readiness and watchdog settings, and maintenance work can
+proceed independently. The sections below give the suggested implementation
+order. See the [README](README.md) for current usage.
 
-## Current baseline
+## Release status
 
-As of v0.7.0, the original deployment MVP is complete: server and app
-initialization, immutable blue/green releases, health-gated deploy and rollback,
-environment management, logs, app status/list/delete, automatic release
-retention, setup scripts, and atomic server-state updates over SSH.
+### Released through v0.8.0
 
-The planned systemd hardening work is also complete through resource controls
-and user drop-ins. Units are validated before installation and reconciled on
-deploy.
+- **Deployment and systemd.** Verna initializes servers and apps, deploys
+  immutable releases over SSH, and health-checks blue/green deploys and
+  rollbacks. It manages environment variables, setup scripts, validated
+  systemd units, resource limits, user drop-ins, logs, app inventory and
+  status, deletion, and automatic release retention.
+- **Caddy lifecycle and concurrency (v0.7.0).** Verna supports external,
+  package, and custom installations, package auto-updates, transactional
+  custom binary upgrades and rollback, build manifests, hosted downloads,
+  update checks, and scoped route sync. Remote locks and revision checks
+  protect [server state](README.md#server-state). Sync uses conditional
+  Caddy updates and refuses ambiguous slot changes.
+- **[Structured action auditing](README.md#audit-mutating-actions) (v0.8.0).**
+  Mutating commands record best-effort start and finish events in journald.
+  Events identify the actor and operation and omit or fingerprint sensitive
+  inputs. `server audit` supports filters, JSON output, and follow mode.
+  Journal retention and tamper resistance remain host policy.
 
-The Caddy lifecycle plan is complete: external/package/custom ownership,
-package auto-updates, scoped route sync, transactional custom binary
-install/upgrade/rollback, build manifests, hosted downloads, update checks, and
-concurrency control are implemented.
+### Implemented on master since v0.8.0
 
-Structured action auditing is complete. Every mutating server/app operation
-writes best-effort paired start/finish records over the root-owned,
-reference-counted SSH transport using native journald fields and stable
-action/operation IDs. The command and audit lifecycle use separate leases, so
-completion remains writable after command cleanup without a second SSH
-handshake. Logical actor identity is shared with state revisions and Caddy
-receipts; secret-bearing inputs are omitted or fingerprinted. Catchable
-interruptions at the hidden environment prompt attempt a canceled completion;
-an unmatched start denotes an interrupted client with an unknown outcome.
-`server audit` provides allowlisted filters, trusted-root provenance matching,
-and JSON/follow output, while journald retention and tamper-resistance remain
-host policy.
+[On-demand TLS for customer domains](README.md#on-demand-tls-for-customer-domains)
+is implemented in `11d90f0`. It requires one app on a dedicated Caddy 2.8+
+instance with the HTTP permission module and a Verna-created HTTP server
+on ports 80 and 443.
 
-### On-demand TLS for a dedicated Caddy instance
+- `app init` validates the server before provisioning the app. The first
+  healthy deploy activates the HTTPS catch-all. HTTP redirects to HTTPS,
+  and the public route blocks the private ask path.
+- Deploy, rollback, live path or domain changes, and sync repairs check
+  that the app approves every required domain with 2xx and denies a random
+  name under `example.invalid` with 403 or 404. The route, permission
+  endpoint, and TLS policies switch together in one conditional update.
+- Mixed `app config set` changes update Caddy before running setup scripts
+  or changing systemd. Sync detects TLS drift and can prune confirmed
+  orphaned TLS objects. Deletion requires successful Caddy cleanup.
+- **Compatibility.** Upgrade all clients before enabling this mode.
+  On-demand apps store `on_demand_tls_ask` and `domains.required`. Verna
+  v0.8.0 rejects this state, even for reads. Disabling on-demand TLS
+  restores the fixed-domain array and routing.
 
-An app can opt in with `--on-demand-tls-ask /internal/tls-ask` at init
-or with `app config set`. The path is stored in `on_demand_tls_ask`.
-An empty setting restores fixed-domain routing. Caddy's permission is
-instance-wide, so this mode requires one app and one Verna-created HTTP
-server with the default listeners. Enabling it checks the running Caddy
-version (2.8+) and HTTP permission module.
+### Outstanding verification
 
-Until the first healthy deployment the server has no app route or TLS
-policy. All names, including the required `--domain` entries, use the
-same permission check. A TLS connection policy enables HTTPS and a
-protocol matcher leaves plaintext requests to Caddy's redirect. Public
-requests for the ask path receive a 404 before the app template runs.
+Local tests passed with the race detector, including the live Caddy 2.11.7
+test using a local issuer. The full SSH lifecycle remains unverified on
+Ubuntu. Run [the integration suite](README.md#integration-tests) on a
+disposable Ubuntu 24.04 host and confirm `TestFullLifecycle/OnDemandTLS`
+runs. It covers first deployment, switching slots, rollback, rejected mixed
+configuration changes, sync repair, disable/re-enable, and deletion.
+Without `VERNA_TEST_SSH_HOST` the suite skips the remote lifecycle.
 
-Deploy, rollback, live path or domain changes, and sync repairs verify
-each configured domain (2xx) and a random name under `example.invalid`
-(403 or 404). Verna switches the route, permission, and policies in one
-conditional Caddy update. It compensates for a failed state write before
-stopping the target. Sync reports drift and prunes confirmed orphaned
-TLS objects together. Deletion requires successful Caddy cleanup.
+## Planned work
 
-Dedicated server validation precedes app provisioning. Mixed configuration
-changes apply Caddy first so a rejected route cannot leave an unrecorded
-systemd change or run a setup script. On-demand state uses `domains.required`
-to prevent older clients from rewriting it as fixed-domain routing.
-
-## Remaining work
+For new mutating commands, follow the existing state-locking, revision,
+and audit conventions. Keep secrets and raw executable arguments out of
+audit records. Document new commands and cover their failure paths.
 
 ### 1. Active release pointer
 
-Add a stable path for tooling that must follow the currently deployed release:
+Add a stable symlink for tools that need the current release.
 
 ```text
 /var/lib/verna/apps/<app>/slots/active -> blue|green
 ```
 
-- Update `slots/active` after a deploy or rollback successfully commits both
-  the Caddy route and `verna.json`.
-- Treat the link as derived state. Deploy and rollback always rewrite it from
-  `active_slot`; they never use it to determine deployment state.
-- Repair or create it from `active_slot` when configuring a scheduled job, so
-  existing apps do not require a new deploy first.
-- Leave it absent before the first successful deployment.
-- Document it in the server directory layout and cover deploy, rollback, and
-  repair behavior in integration tests.
+- Keep `active_slot` in `verna.json` authoritative. Leave the link absent
+  until the first successful deployment.
+- Atomically replace the link after `CommitAppSwitch` succeeds in
+  [deploy](internal/deploy/deploy.go) and [rollback](cmd/verna/rollback.go).
+  A failed health check, TLS probe, Caddy update, or state write must
+  leave the previous link intact.
+- Recreate a missing or incorrect link from state when configuring a
+  scheduled job so existing apps can adopt timers without redeploying.
+- Document the link in the [server layout](README.md#server-layout) and
+  test first deploy, subsequent deploy, rollback, failed switches, and repair.
 
 ### 2. Scheduled jobs
 
-Add systemd timers for commands that should always run from the active release.
-
-Command surface:
+Run commands from the active release using systemd timers. The proposed
+CLI is shown below.
 
 ```text
 verna app timer set --name <name> --on-calendar <expr> \
@@ -93,110 +96,95 @@ verna app timer run <name>
 verna app timer unset <name>
 ```
 
-- Store timer definitions per app in `verna.json`: name, calendar expression,
-  executable path and arguments, and optional randomized delay.
-- Generate a oneshot service and timer for each job. The service uses
-  `slots/active` for its working directory, executable, and runtime environment.
-- Run jobs as the app user with the app unit's sandbox and resource settings.
-  Share unit-generation helpers rather than duplicating the sandbox block.
-- Set `Persistent=true`; enabling a timer starts it immediately. A oneshot
-  service provides the singleton guarantee for overlapping timer events.
-- Validate names, paths, arguments, schedules, and generated units before
-  installing them.
-- `timer list` reports the configured schedule plus systemd's next and last run
-  data. `timer run` provides an immediate test path.
-- Warn when enabling a timer before the first deployment; the job cannot
-  succeed until `slots/active` and its runtime environment exist.
-- `timer unset` disables and removes both units. `app delete` removes every
-  timer owned by the app.
-- Add unit tests for state and unit generation, plus an integration test that
-  runs a job before and after a deploy and observes the corresponding release.
+- Store each job's name, calendar expression, executable path, arguments,
+  and optional randomized delay in the app's state. Validate these inputs
+  and the generated units before installation.
+- Generate a oneshot service and timer per job. Resolve the working
+  directory, executable, and `.verna/env/runtime.env` through `slots/active`.
+  Reuse the app unit's user, sandbox, and resource settings through shared
+  [systemd helpers](internal/systemd/systemd.go).
+- Set `Persistent=true` and start the timer when enabling it. Keep one
+  service instance per job to prevent overlapping timer activations.
+  Warn if the first deployment has yet to create the active link and
+  runtime environment.
+- Show the configured schedule and systemd's next and last run times in
+  `timer list`. Use `timer run` to trigger the service immediately.
+- Disable and remove both units on `timer unset`. Remove all of the app's
+  timers and job services on `app delete`.
+- Test state and unit generation. In the integration suite, run a job
+  before and after a deploy and verify which release each run used.
 
 ### 3. Deploy hook
 
-Support a health-gated, release-local command for database migrations and
-similar deployment work.
+Run a release-local command for migrations or similar deployment work.
+The existing setup script provisions the host as root when its content
+changes. The hook runs as the app user on each deploy.
 
-- Add app configuration for a hook executable and arguments, stored in
-  `verna.json` and exposed through `app config`.
-- Generate `<app>-deploy-hook@.service` as a oneshot unit. It runs as the app
-  user through `slots/%i`, with the target slot's runtime environment,
-  sandboxing, resource limits, and journal logging.
-- During deploy, run the hook after the target runtime environment and units
-  are ready, but before starting the target app. A non-zero exit aborts the
-  deploy while the old slot remains live.
-- Do not run the hook during rollback.
-- Document that hooks must be idempotent and compatible with both application
-  versions during a blue/green transition.
-- Test successful and failing hooks, including the guarantee that a failed hook
-  leaves traffic and authoritative state on the old slot.
-
-This is separate from the existing setup script: setup scripts provision the
-host as root when their content changes; deploy hooks run from every new release
-as the app user.
+- Store the executable and arguments in `verna.json` and expose them
+  through `app config`.
+- Generate `<app>-deploy-hook@.service` as a oneshot unit using
+  `slots/%i`, the target slot's environment, the app's sandbox and
+  resource limits, and journal logging.
+- Run the hook after preparing the target environment and units and
+  completing any pending setup script, before starting the target app.
+  Skip the hook during rollback.
+- Document idempotency and compatibility with both releases. Test success
+  and failure. A non-zero exit must leave the previous slot serving
+  traffic, with its Caddy route, TLS permission endpoint, `active_slot`,
+  and active link unchanged.
 
 ### 4. Optional systemd readiness and watchdog
 
-Allow applications that implement `sd_notify` to opt into systemd-native
-readiness:
-
-- Add `app config set --startup-notify=true|false`. Enabled units use
-  `Type=notify` and `NotifyAccess=main`; the default remains `Type=exec`.
-- Add `--watchdog-sec <duration>`, valid only with startup notification, and
+- Add `app config set --startup-notify=true|false` for apps that implement
+  `sd_notify`. Enabled units use `Type=notify` and `NotifyAccess=main`.
+  Keep `Type=exec` as the default.
+- Accept `--watchdog-sec <duration>` only with startup notification and
   render `WatchdogSec=`.
-- Keep the HTTP health check as the authority for switching traffic.
-- Include both settings in config list/get, unit reconciliation, validation,
-  documentation, and unit/integration tests.
+- Keep HTTP health checks and any configured TLS permission probes in
+  the traffic switch path.
+- Cover both settings in config list/get, unit reconciliation, validation,
+  documentation, and unit and integration tests.
 
-### 5. Small reliability and maintenance improvements
+### 5. Independent reliability and maintenance improvements
 
-#### Health-check environment changes
+#### Check health after environment changes
 
-`app env set` and `app env unset` currently restart the active slot without
-checking it. After restart, run the same health check used by `app config set`.
-The environment setting remains saved if restart or health checking fails, but
-the command must return a loud error with remediation and log hints.
+[`app env set` and `app env unset`](cmd/verna/env.go) save state and restart
+the active slot without checking its health. Reuse the post-restart check
+from [`app config set`](cmd/verna/config_set.go). Keep the saved settings
+on restart or health failure and return an error with recovery and log
+instructions. Preserve the existing save-only behavior before first deploy.
 
 #### Retry brief upstream restarts
 
-Add bounded `lb_try_duration` and `lb_try_interval` values to the default Caddy
-reverse-proxy presets. This should cover the short connection-refused window
-while systemd restarts a crashed app without changing deploy routing semantics.
-Verify that custom handle templates remain untouched.
+Add bounded `lb_try_duration` and `lb_try_interval` values to the
+[built-in Caddy proxy presets](internal/caddy/presets.go) and the
+[template fallback](internal/caddy/caddy.go). Test a brief connection
+refusal during a systemd restart. Preserve custom handle templates and
+existing deploy routing behavior.
 
 #### Manual release pruning
 
-Successful deploys already prune releases beyond the configured retention
-limit. Add `verna app prune` so an operator can apply the same selection logic
-without deploying. It must preserve every release referenced by either slot
-and report what it removed.
-
-## Suggested order
-
-1. Active release pointer and scheduled jobs.
-2. Deploy hook.
-3. Readiness notification and watchdog.
-4. The independent reliability and maintenance improvements.
-
-The active pointer is a prerequisite for timers. The other groups can be
-implemented independently.
+Successful deploys already prune old releases. Add `verna app prune` using
+the existing [retention selection logic](internal/deploy/deploy.go).
+Preserve releases referenced by either slot and report the releases
+actually removed.
 
 ## Deferred or out of scope
 
-- Socket activation: the added application contract and handoff complexity do
-  not replace health-gated blue/green deployment.
-- Full user-supplied systemd units: drop-ins provide the intended escape hatch
-  while Verna retains its deployment contract.
-- Journald namespaces, path units, and `MemoryDenyWriteExecute=yes` by default:
-  revisit only for a concrete use case; the latter is already available via a
-  drop-in.
-- Building Caddy with xcaddy on production hosts or during upgrade: custom
-  builds remain client/CI artifacts uploaded transactionally.
-- A Verna-maintained Caddy service, the legacy `server install-caddy` command,
-  and a standalone GitHub-release installer: managed modes continue to use the
-  official package's `caddy-api.service` and support files.
-- Automatic Caddy upgrades during app deploys: Caddy is server-wide and keeps
-  an explicit lifecycle.
-- Advisory handle-template module checks: Caddy's route API safely rejects an
-  invalid handler, while candidate-against-live-config validation remains the
-  authoritative custom-build check.
+- Retain health-checked blue/green deployment. Socket activation would
+  add an application contract and handoff complexity.
+- Keep Verna-generated systemd units with user drop-ins. Defer full
+  user-supplied units, journald namespaces, path units, and enabling
+  `MemoryDenyWriteExecute=yes` by default. Apps can opt in via a drop-in.
+- Build custom Caddy binaries on the client or in CI. Keep production
+  hosts free of xcaddy builds during installation and upgrade.
+- Continue using the official package's `caddy-api.service` and support
+  files. Leave the legacy `server install-caddy` command retired and
+  exclude a Verna-maintained Caddy service and standalone GitHub-release
+  installer.
+- Keep Caddy upgrades separate from app deploys because they affect
+  the whole instance.
+- Defer advisory module checks for handle templates. Caddy validates
+  submitted routes, and custom builds are checked against the live
+  configuration before activation.
