@@ -47,11 +47,41 @@ fi
 	return strings.TrimSpace(out), err
 }
 
-func ensureActiveReleaseLink(remote stateRemote, rootDir, appName string, app *AppState) error {
-	// Stage on the same filesystem for an atomic rename. GNU mv -T replaces
-	// the link itself even when it points to a directory.
+// PrepareDeploySlot keeps readers of slots/active off the slot about to
+// be reused. Jobs and hooks additionally require a usable active link.
+func (lock *StateLock) PrepareDeploySlot(rootDir, appName string, app *AppState) error {
+	if lock == nil || lock.client == nil || lock.lease == nil {
+		return fmt.Errorf("server state lock is not held")
+	}
+	if len(app.Timers) > 0 || app.DeployHook != "" {
+		return ensureActiveReleaseLink(lock.client, rootDir, appName, app)
+	}
+	return protectActiveLink(lock.client, rootDir, appName, app)
+}
+
+// Missing links and non-link obstructions cannot follow the target slot.
+// Leave them for post-switch publication so they don't block a rollback.
+func protectActiveLink(remote stateRemote, rootDir, appName string, app *AppState) error {
 	const script = `set -eu
 cd "$1"
+if [ ! -L active ]; then exit 0; fi
+if [ -n "$2" ] && [ "$(readlink active)" = "$2" ]; then exit 0; fi
+` + publishActiveLink
+	_, err := runActiveReleaseScript(remote, rootDir, appName, app, script)
+	return err
+}
+
+func ensureActiveReleaseLink(remote stateRemote, rootDir, appName string, app *AppState) error {
+	const script = `set -eu
+cd "$1"
+` + publishActiveLink
+	_, err := runActiveReleaseScript(remote, rootDir, appName, app, script)
+	return err
+}
+
+// Stage on the same filesystem for an atomic rename. GNU mv -T replaces
+// the link itself even when it points to a directory.
+const publishActiveLink = `
 if [ -e active ] && [ ! -L active ]; then
     echo "slots/active exists and is not a symlink" >&2
     exit 1
@@ -72,9 +102,6 @@ trap 'rm -f -- "$tmp/active"; rmdir -- "$tmp"' EXIT
 ln -s -- "$2" "$tmp/active"
 mv -Tf -- "$tmp/active" active
 `
-	_, err := runActiveReleaseScript(remote, rootDir, appName, app, script)
-	return err
-}
 
 // CheckReleaseExecutables validates all commands before deploy repoints a slot.
 func CheckReleaseExecutables(remote stateRemote, dir string, app *AppState) error {
@@ -174,6 +201,9 @@ func prepareRollbackSlot(remote stateRemote, rootDir, appName string, app *AppSt
 	if (target != "blue" && target != "green") || target == app.ActiveSlot ||
 		release == "" || release == "." || release == ".." || strings.Contains(release, "/") {
 		return fmt.Errorf("invalid rollback slot or release")
+	}
+	if err := protectActiveLink(remote, rootDir, appName, app); err != nil {
+		return fmt.Errorf("protecting active release before rollback: %w", err)
 	}
 	const script = `set -eu
 cd "$1"

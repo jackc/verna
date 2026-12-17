@@ -225,9 +225,43 @@ func TestEnsureActiveBeforeSlotReuse(t *testing.T) {
 	}
 }
 
+func TestProtectActiveLinkBeforeSlotReuse(t *testing.T) {
+	root, slots, app := activeReleaseFixture(t)
+	active := filepath.Join(slots, "active")
+	protect := func() {
+		t.Helper()
+		if err := protectActiveLink(&localStateRemote{}, root, "demo", app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("blue", active); err != nil {
+		t.Fatal(err)
+	}
+	protect()
+	if _, err := os.Lstat(active); !os.IsNotExist(err) {
+		t.Fatal("stale link left before first deploy")
+	}
+	app.ActiveSlot = "blue"
+	protect()
+	if _, err := os.Lstat(active); !os.IsNotExist(err) {
+		t.Fatal("published a missing link before the switch")
+	}
+	if err := os.WriteFile(active, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	protect()
+	if data, err := os.ReadFile(active); err != nil || string(data) != "keep" {
+		t.Fatal("overwrote a regular file")
+	}
+}
+
 func TestRollbackAfterFailedDeployment(t *testing.T) {
 	root, slots, app := activeReleaseFixture(t)
 	app.ActiveSlot = "blue"
+	active := filepath.Join(slots, "active")
+	if err := os.Symlink("green", active); err != nil {
+		t.Fatal(err)
+	}
 	green := filepath.Join(slots, "green")
 	if err := os.Remove(green); err != nil {
 		t.Fatal(err)
@@ -244,6 +278,9 @@ func TestRollbackAfterFailedDeployment(t *testing.T) {
 	}
 	if got, err := os.Readlink(green); err != nil || got != filepath.Join(root, "apps/demo/releases/r2") {
 		t.Fatalf("rollback selected %q, %v", got, err)
+	}
+	if got, err := os.Readlink(active); err != nil || got != "blue" {
+		t.Fatalf("rollback exposed uncommitted target: active = %q, %v", got, err)
 	}
 }
 

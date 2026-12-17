@@ -64,10 +64,8 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 	// A failed publication may have left active pointing at the slot we
 	// are about to reuse. Repair it before touching either slot or release.
-	if len(app.Timers) > 0 || app.DeployHook != "" {
-		if err := cfg.StateLock.EnsureActiveReleaseLink(cfg.RootDir, cfg.AppName, app); err != nil {
-			return nil, fmt.Errorf("protecting active release before deploy: %w", err)
-		}
+	if err := cfg.StateLock.PrepareDeploySlot(cfg.RootDir, cfg.AppName, app); err != nil {
+		return nil, fmt.Errorf("protecting active release before deploy: %w", err)
 	}
 
 	// Step 2: Upload artifact.
