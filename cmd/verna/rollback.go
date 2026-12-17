@@ -87,7 +87,7 @@ func newRollbackCmd() *cobra.Command {
 
 			// Write runtime.env for the target slot.
 			fmt.Println("  Writing runtime.env...")
-			if err := server.WriteRuntimeEnv(client, defaultRootDir, appName, targetSlot, target.Port, app.Env); err != nil {
+			if err := server.WriteRuntimeEnv(client, defaultRootDir, appName, targetSlot, target.Port, app); err != nil {
 				return fmt.Errorf("writing runtime.env: %w", err)
 			}
 

@@ -36,9 +36,8 @@ func unpackReleaseCommand(dest, owner string) string {
 	return "set -- " + quote(dest) + " " + quote(owner) + "\n" + unpackRelease
 }
 
-// unpackRelease receives the archive on stdin, the destination in $1 and
-// root:<app group> in $2. Keep a private parent around the extracted tree:
-// tar can restore even the mode of "." from the archive.
+// Unpack stdin to $1 with owner $2. The private staging parent protects
+// the tree even when tar restores the mode of "." from the archive.
 const unpackRelease = `set -eu
 dest=$1
 stage=$(mktemp -d "${dest%/*}/.unpack.XXXXXXXX")
@@ -53,10 +52,10 @@ if [ -e "$tree/.verna" ] || [ -L "$tree/.verna" ]; then
     exit 1
 fi
 
-# Do not follow symlinks when applying ownership or modes. Preserve public
-# read/execute bits and grant the app group access to private artifacts.
+# All local accounts may read the artifact. X grants execute permission
+# only on directories and files already marked executable.
 chown -hR -- "$2" "$tree"
-chmod -R u+rwX,g+rX,go-w,a-st "$tree"
+chmod -R a+rX,u+w,go-w,a-st "$tree"
 
 # A release link must still resolve within the tree after the move.
 find "$tree" -type l -exec sh -ec '

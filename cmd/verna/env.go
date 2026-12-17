@@ -398,7 +398,7 @@ func syncEnvToActiveSlot(client *ssh.Client, rootDir, appName string, app *serve
 		return fmt.Errorf("environment changes were saved, but the active slot link could not be verified: %w", err)
 	}
 
-	if err := server.WriteRuntimeEnv(client, rootDir, appName, app.ActiveSlot, slot.Port, app.Env); err != nil {
+	if err := server.WriteRuntimeEnv(client, rootDir, appName, app.ActiveSlot, slot.Port, app); err != nil {
 		return fmt.Errorf("environment changes were saved, but writing runtime.env failed: %w", err)
 	}
 

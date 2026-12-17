@@ -645,3 +645,37 @@ func TestDeployHookStateCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployHookUserCompatibility(t *testing.T) {
+	app := AppState{User: "web", ExecPath: "web", DeployHook: "tool", DeployHookArgs: []string{"migrate"}, DeployHookUser: "postgres"}
+	var old struct {
+		ExecPath releasePaths[string] `json:"exec_path"`
+	}
+	data, err := json.Marshal(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if json.Unmarshal(data, &old) == nil {
+		t.Fatal("old client could silently drop the hook user")
+	}
+	var got AppState
+	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(app, got) || got.EffectiveDeployHookUser() != "postgres" {
+		t.Fatalf("round trip: %s, %#v, %v", data, got, err)
+	}
+	got.DeployHookUser = ""
+	data, err = json.Marshal(got)
+	if err != nil || json.Unmarshal(data, &old) != nil || old.ExecPath.DeployHook != "tool" || got.EffectiveDeployHookUser() != "web" {
+		t.Fatalf("clearing user: %s, %v", data, err)
+	}
+	for _, raw := range []string{
+		`{"exec_path":{"web":"web","deploy_hook":{"path":"migrate"}}}`,
+		`{"exec_path":{"web":"web","deploy_hook":{"user":"postgres"}}}`,
+	} {
+		if json.Unmarshal([]byte(raw), &got) == nil {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+	if _, err := json.Marshal(AppState{DeployHookUser: "root"}); err == nil {
+		t.Fatal("accepted user without hook")
+	}
+}

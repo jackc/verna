@@ -646,9 +646,36 @@ JSON array. Keep secrets in the app environment. The command is visible in
 configuration, systemd and the process list. Audit records use a count and
 SHA-256 fingerprint.
 
+By default the hook runs as the app user. To run migrations as an existing
+OS account, set `--deploy-hook-user` alongside the command or separately.
+
+```sh
+verna app config set --deploy-hook bin/hub --deploy-hook-user hub-migrate \
+  --deploy-hook-arg migrate \
+  --deploy-hook-arg='--database-url=postgres://hub_owner@/hub?host=/var/run/postgresql'
+verna app config get deploy-hook-user
+```
+
+Verna checks the account when you configure it and before each deploy.
+The hook uses that account's primary and supplementary groups. Verna never
+creates or deletes the account. You can select `root` or `postgres`. Only
+use a privileged account if you trust the release code and its inputs,
+including the app environment and any files it loads from `shared/`.
+
+Hook users can read and execute the incoming artifact without joining the
+app group. The hook retains the same sandbox exception for `shared/` as
+the app. Filesystem permissions determine which files it can write there.
+
+`app status`, `config list` and `config get deploy-hook-user` show the
+effective user. Changing the command preserves the selected account.
+Use `verna app config set --deploy-hook-user ""` to restore the default.
+Removing the hook also clears its user. Changes retire the old unit while
+idle and take effect on the next deploy. Upgrade all Verna clients before
+setting a user, since older versions cannot read state with this option.
+
 Deploy checks the executable before reusing the inactive slot. Verna
 installs a oneshot unit, finishes any pending root setup script, then runs
-the hook as the app user **before starting the target app**. Its working
+the hook **before starting the target app**. Its working
 directory is the incoming release. It gets the target's `runtime.env`,
 `PORT`, `VERNA_APP` and `VERNA_SLOT`, plus the app's built-in sandbox and
 resource limits. The web unit's custom drop-in applies only to the web
@@ -891,11 +918,14 @@ restore previously active timers it already removed.
       shared/                        # persistent mutable data
 ```
 
-New releases are owned by `root`. Verna grants the app group read access
-to artifact files and execute access to directories and executables. The
-app cannot change the release, even outside the systemd sandbox. Use
-`shared/` for writable data. Existing releases keep their original
-ownership, including when you roll back.
+New release artifacts are owned by `root:root` and readable by all local
+users. Only root can modify them. Use `shared/` for writable data. Existing
+artifacts retain their original permissions, including on rollback.
+
+Verna writes generated files separately. The Caddy template is readable
+only by root (`0600`). The app group can also read `runtime.env` (`0640`)
+so scheduled jobs can check the active slot's port. Systemd passes the
+environment to the hook even when its user cannot read the file directly.
 
 Tools can use `/var/lib/verna/apps/myapp/slots/active` to reach the current
 release. The link appears on the first successful deploy. It points to
@@ -941,9 +971,11 @@ is supplied separately at deploy time.
 
 Keep the top-level `.verna/` path free for generated metadata. Symlinks
 must be relative and resolve to existing targets inside the release.
-Verna removes group and other write permissions and clears setuid, setgid
-and sticky bits. Files packaged with owner-only access become readable by
-the app group, while public files remain public.
+
+**Keep secrets out of the archive.** Verna sets directories and executable
+files to `0755` and other regular files to `0644`. Even files packaged as
+`0600` become readable by other accounts on the server. Use `verna app env`
+for secrets.
 
 Release IDs are generated automatically from the deploy timestamp and a SHA-256 hash prefix of the tarball contents (e.g. `20260307T120102Z-a1b2c3d4e5f6`).
 

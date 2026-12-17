@@ -2,28 +2,31 @@ package server
 
 import (
 	"fmt"
-
-	"github.com/jackc/verna/internal/ssh"
+	"strings"
 )
 
-// WriteCaddyHandleTemplate writes the caddy handle template file for a given app and slot.
-// It creates the .verna/ directory inside the slot path if needed.
-func WriteCaddyHandleTemplate(client *ssh.Client, rootDir, appName, slot, template string) error {
-	vernaDir := fmt.Sprintf("%s/apps/%s/slots/%s/.verna", rootDir, appName, slot)
+// WriteCaddyHandleTemplate saves the template for rollback.
+func WriteCaddyHandleTemplate(client stateRemote, rootDir, appName, slot, template string) error {
+	path := fmt.Sprintf("%s/apps/%s/slots/%s/.verna/caddy-handle-template.json", rootDir, appName, slot)
+	return writeReleaseMetadata(client, path, template+"\n", "")
+}
 
-	if _, err := client.Run(fmt.Sprintf("mkdir -p %s", vernaDir)); err != nil {
-		return fmt.Errorf("creating .verna directory: %w", err)
-	}
-
-	filePath := vernaDir + "/caddy-handle-template.json"
-	tmpPath := filePath + ".tmp"
-	writeCmd := fmt.Sprintf("cat > %q << 'VERNA_CADDY_EOF'\n%s\nVERNA_CADDY_EOF", tmpPath, template)
-	if _, err := client.Run(writeCmd); err != nil {
-		return fmt.Errorf("writing caddy-handle-template.json: %w", err)
-	}
-	if _, err := client.Run(fmt.Sprintf("mv %q %q", tmpPath, filePath)); err != nil {
-		return fmt.Errorf("renaming caddy-handle-template.json: %w", err)
-	}
-
-	return nil
+// Keep generated files private from creation, including on older releases
+// whose metadata directories may be world-readable.
+func writeReleaseMetadata(client stateRemote, path, content, group string) error {
+	cmd := "set -- " + stateShellQuote(path) + " " + stateShellQuote(group) + `
+set -eu
+umask 022
+mkdir -p -- "${1%/*}"
+tmp=$(mktemp "$1.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+if [ -n "$2" ]; then
+    chgrp -- "$2" "$tmp"
+    chmod 0640 "$tmp"
+fi
+mv -fT -- "$tmp" "$1"
+`
+	_, err := client.RunWithInput(cmd, strings.NewReader(content))
+	return err
 }

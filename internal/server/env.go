@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/jackc/verna/internal/ssh"
 )
 
 // FormatRuntimeEnv produces the content of a runtime.env file in systemd EnvironmentFile format.
@@ -81,25 +79,9 @@ func quoteEnvValue(s string) string {
 	return b.String()
 }
 
-// WriteRuntimeEnv writes the runtime.env file for a given app and slot.
-// It creates the env/ directory inside the slot path if needed.
-func WriteRuntimeEnv(client *ssh.Client, rootDir, appName, slot string, port int, envVars map[string]string) error {
-	envDir := fmt.Sprintf("%s/apps/%s/slots/%s/.verna/env", rootDir, appName, slot)
-
-	if _, err := client.Run(fmt.Sprintf("mkdir -p %s", envDir)); err != nil {
-		return fmt.Errorf("creating env directory: %w", err)
-	}
-
-	content := FormatRuntimeEnv(port, envVars)
-
-	envPath := envDir + "/runtime.env"
-	tmpPath := envPath + ".tmp"
-	if err := client.Upload(strings.NewReader(content), tmpPath); err != nil {
-		return fmt.Errorf("writing runtime.env: %w", err)
-	}
-	if _, err := client.Run(fmt.Sprintf("mv %q %q", tmpPath, envPath)); err != nil {
-		return fmt.Errorf("renaming runtime.env: %w", err)
-	}
-
-	return nil
+// WriteRuntimeEnv allows the app group to read PORT for the scheduled
+// job launcher's slot check. Systemd reads the file for other hook users.
+func WriteRuntimeEnv(client stateRemote, rootDir, appName, slot string, port int, app *AppState) error {
+	path := fmt.Sprintf("%s/apps/%s/slots/%s/.verna/env/runtime.env", rootDir, appName, slot)
+	return writeReleaseMetadata(client, path, FormatRuntimeEnv(port, app.Env), app.Group)
 }

@@ -96,6 +96,7 @@ type AppState struct {
 	Domains            []string             `json:"domains"`
 	ExecPath           string               `json:"exec_path"`
 	DeployHook         string               `json:"-"` // encoded alongside ExecPath when configured
+	DeployHookUser     string               `json:"-"`
 	DeployHookArgs     []string             `json:"deploy_hook_args,omitempty"`
 	HealthCheckPath    string               `json:"health_check_path"`
 	HealthCheckTimeout int                  `json:"health_check_timeout"`
@@ -141,12 +142,29 @@ type scheduledSlot struct {
 
 // Clients expecting a single path must fail before deploying without the
 // hook or silently dropping it during an unrelated state write.
-type releasePaths struct {
+type releasePaths[T any] struct {
 	Web        string `json:"web"`
-	DeployHook string `json:"deploy_hook"`
+	DeployHook T      `json:"deploy_hook"`
+}
+
+// An object in place of the old hook string makes clients that cannot
+// honor the selected identity reject the state before deploying or writing.
+type hookWithUser struct {
+	Path string `json:"path"`
+	User string `json:"user"`
+}
+
+func (a *AppState) EffectiveDeployHookUser() string {
+	if a.DeployHook != "" && a.DeployHookUser == "" {
+		return a.User
+	}
+	return a.DeployHookUser
 }
 
 func (a AppState) MarshalJSON() ([]byte, error) {
+	if a.DeployHookUser != "" && a.DeployHook == "" {
+		return nil, fmt.Errorf("deploy hook user requires an executable")
+	}
 	if a.DeployHook == "" && len(a.DeployHookArgs) != 0 {
 		return nil, fmt.Errorf("deploy hook arguments require an executable")
 	}
@@ -158,7 +176,11 @@ func (a AppState) MarshalJSON() ([]byte, error) {
 		if a.ExecPath == "" {
 			return nil, fmt.Errorf("deploy hook requires a web executable")
 		}
-		paths = releasePaths{Web: a.ExecPath, DeployHook: a.DeployHook}
+		var hook any = a.DeployHook
+		if a.DeployHookUser != "" {
+			hook = hookWithUser{Path: a.DeployHook, User: a.DeployHookUser}
+		}
+		paths = releasePaths[any]{Web: a.ExecPath, DeployHook: hook}
 	}
 	var domains any = a.Domains
 	if a.OnDemandTLSAsk != "" {
@@ -190,14 +212,26 @@ func (a *AppState) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if len(wire.ExecPath) > 0 && wire.ExecPath[0] == '{' {
-		var paths releasePaths
+		var paths releasePaths[json.RawMessage]
 		if err := json.Unmarshal(wire.ExecPath, &paths); err != nil {
 			return err
 		}
-		if paths.Web == "" || paths.DeployHook == "" {
+		if len(paths.DeployHook) > 0 && paths.DeployHook[0] == '{' {
+			var hook hookWithUser
+			if err := json.Unmarshal(paths.DeployHook, &hook); err != nil {
+				return err
+			}
+			if hook.User == "" {
+				return fmt.Errorf("deploy_hook object requires a user")
+			}
+			wire.DeployHook, wire.DeployHookUser = hook.Path, hook.User
+		} else if err := json.Unmarshal(paths.DeployHook, &wire.DeployHook); err != nil {
+			return fmt.Errorf("decoding deploy hook: %w", err)
+		}
+		if paths.Web == "" || wire.DeployHook == "" {
 			return fmt.Errorf("exec_path object requires web and deploy_hook executables")
 		}
-		wire.appFields.ExecPath, wire.DeployHook = paths.Web, paths.DeployHook
+		wire.appFields.ExecPath = paths.Web
 	} else if len(wire.ExecPath) > 0 {
 		if err := json.Unmarshal(wire.ExecPath, &wire.appFields.ExecPath); err != nil {
 			return fmt.Errorf("decoding exec path: %w", err)

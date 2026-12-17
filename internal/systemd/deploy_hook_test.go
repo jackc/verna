@@ -136,3 +136,31 @@ func TestDeployHookCleanupOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployHookUser(t *testing.T) {
+	base := UnitConfig{AppName: "demo", RootDir: "/var/lib/verna", User: "web", Group: "web-group", MemoryMax: "512M"}
+	for _, name := range []string{"root", "postgres", "hub-migrate", "_migrate"} {
+		r := &timerRemote{}
+		if err := CheckDeployHookUser(r, name); err != nil || len(r.commands) != 1 {
+			t.Fatalf("checking %q: %v, %v", name, err, r.commands)
+		}
+		cfg := DeployHookConfig(base, name)
+		unit, err := renderDeployHook(cfg, "migrate", nil)
+		if err != nil || !strings.Contains(unit, "\nUser="+name+"\n") || strings.Contains(unit, "\nGroup=") ||
+			!strings.Contains(unit, "ReadWritePaths=/var/lib/verna/apps/demo/shared") || !strings.Contains(unit, "MemoryMax=512M") {
+			t.Fatalf("hook as %q: %v\n%s", name, err, unit)
+		}
+	}
+	if cfg := DeployHookConfig(base, ""); cfg.User != "web" || cfg.Group != "web-group" {
+		t.Fatalf("default identity changed: %#v", cfg)
+	}
+	r := &timerRemote{fail: "id -u"}
+	for _, name := range []string{"-root", "0", "a;id", "foo bar", "%i", "foo\nUser=root", "user:group"} {
+		if CheckDeployHookUser(r, name) == nil || len(r.commands) != 0 {
+			t.Errorf("accepted unsafe account %q", name)
+		}
+	}
+	if CheckDeployHookUser(r, "") != nil || len(r.commands) != 0 || CheckDeployHookUser(r, "missing") == nil {
+		t.Fatal("expected lookup only for an explicit user and failure for a missing account")
+	}
+}

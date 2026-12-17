@@ -79,6 +79,7 @@ func newStatusCmd() *cobra.Command {
 
 			if app.DeployHook != "" {
 				fmt.Printf("Deploy hook: configured (%s%s@.service)\n", appName, systemd.DeployHookSuffix)
+				fmt.Printf("Deploy hook user: %s\n", app.EffectiveDeployHookUser())
 				if err := systemd.CheckDeployHookIdle(client, appName); err != nil {
 					fmt.Printf("             %v\n", err)
 				}

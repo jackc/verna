@@ -64,6 +64,7 @@ var (
 	sshKeyFile        string
 	skipRemote        bool
 	tmpDir            string
+	nextDeploy        time.Time
 )
 
 func TestMain(m *testing.M) {
@@ -132,12 +133,17 @@ set -eu
 test "$#" = 2
 test -z "$2"
 test -f ../../shared/setup-ready
+test -r testapp
+test ! -w testapp
+test ! -w .
+test ! -w ../../slots
+if test "$(id -un)" = daemon; then test ! -r .verna/env/runtime.env; fi
 if test -f ../../shared/hold-hook; then exec sleep 180; fi
 printf '%s|%s|%s|%s|%s|%s|%s\n' "$(id -un)" "$VERNA_APP" "$VERNA_SLOT" "$PORT" "$FOO" "$(pwd -P)" "$1" >> ../../shared/hooks
 echo 'ran deployment migration'
 test ! -e ../../shared/fail-hook
 `
-		if err := os.WriteFile(filepath.Join(testAppBinDir, "migrate"), []byte(hook), 0755); err != nil {
+		if err := os.WriteFile(filepath.Join(testAppBinDir, "migrate"), []byte(hook), 0700); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -213,6 +219,12 @@ func buildBinary(pkg, outputPath, goos, goarch string) error {
 
 func runVerna(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
+	// The lifecycle reuses one tarball. Its release ID changes only once
+	// per second, so even a failed deploy can collide with the next one.
+	if len(args) > 3 && args[0] == "app" && args[3] == "deploy" {
+		time.Sleep(time.Until(nextDeploy))
+		defer func() { nextDeploy = time.Now().Truncate(time.Second).Add(time.Second) }()
+	}
 	cmd := exec.Command(vernaBin, args...)
 	cmd.Env = append(os.Environ(),
 		"VERNA_SSH_HOST="+sshHost,
@@ -689,7 +701,16 @@ func TestFullLifecycle(t *testing.T) {
 		// Check filesystem access outside the service sandbox.
 		runOnServer(t, `set -eu
 cd -P `+activeLink+`
-test "$(stat -c %U:%G testapp)" = root:`+testAppName+`
+test "$(stat -c %U:%G:%a testapp)" = root:root:755
+test "$(stat -c %U:%G:%a .verna/env/runtime.env)" = root:`+testAppName+`:640
+test "$(stat -c %a .verna/caddy-handle-template.json)" = 600
+runuser -u nobody -- sh -ec '
+    test -x testapp
+    test -r testapp
+    test ! -w testapp
+    test ! -r .verna/env/runtime.env
+    test ! -r .verna/caddy-handle-template.json
+'
 test -z "$(find . ! -user root -print -quit)"
 runuser -u `+testAppName+` -- sh -ec '
     test -r testapp
@@ -1703,7 +1724,9 @@ func testOnDemandTLS(t *testing.T) {
 	}
 	const dir = vernaRootDir + "/apps/" + testAppName
 	const unit = "/etc/systemd/system/" + hookBase + "@.service"
-	app("config", "set", "--deploy-hook", "missing hook")
+	runVernaFail(t, "app", "--app", testAppName, "config", "set", "--deploy-hook-user", "daemon")
+	runVernaFail(t, "app", "--app", testAppName, "config", "set", "--deploy-hook", "migrate", "--deploy-hook-user", "verna-itest-no-such-user")
+	app("config", "set", "--deploy-hook", "missing hook", "--deploy-hook-user", "root")
 	_, missing := runVernaFail(t, "app", "--app", testAppName, "deploy",
 		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
 	if !strings.Contains(missing, "deploy hook executable missing hook") {
@@ -1711,6 +1734,9 @@ func testOnDemandTLS(t *testing.T) {
 	}
 	runOnServer(t, "test ! -L "+dir+"/slots/blue")
 	app("config", "set", "--deploy-hook", "")
+	if got := app("config", "get", "deploy-hook-user"); strings.TrimSpace(got) != "" {
+		t.Fatal("removing hook left user configured", got)
+	}
 	// A healthy process alone must not publish the first release.
 	_, probeErr := runVernaFail(t, "app", "--app", testAppName, "deploy",
 		"--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
@@ -1757,21 +1783,46 @@ touch setup-ready
 		t.Fatal(got)
 	}
 	runOnServer(t, "test ! -e "+dir+"/shared/hooks")
+	// Only the record file is writable by the separate hook account.
+	runOnServer(t, "install -m 0600 -o daemon /dev/null "+dir+"/shared/hooks")
+	app("config", "set", "--deploy-hook-user", "daemon")
+	if got := app("config", "get", "deploy-hook-args"); strings.TrimSpace(got) != string(encoded) {
+		t.Fatal("setting user changed arguments", got)
+	}
+	app("config", "set", "--deploy-hook", "migrate", "--deploy-hook-arg", literal, "--deploy-hook-arg=")
+	if got := app("config", "get", "deploy-hook-user"); strings.TrimSpace(got) != "daemon" {
+		t.Fatal(got)
+	}
+	if got := app("status"); !strings.Contains(got, "Deploy hook user: daemon") {
+		t.Fatal(got)
+	}
 	var records string
-	checkHook := func(slot string, port string) {
+	checkHook := func(user, slot, port string) {
 		t.Helper()
 		release := strings.TrimSpace(runOnServer(t, "readlink -f "+dir+"/slots/"+slot))
-		records += strings.Join([]string{testAppName, testAppName, slot, port, "hook-env", release, literal}, "|") + "\n"
+		records += strings.Join([]string{user, testAppName, slot, port, "hook-env", release, literal}, "|") + "\n"
 		if got := runOnServer(t, "cat "+dir+"/shared/hooks"); got != records {
 			t.Fatalf("hook wrote %q, want %q", got, records)
 		}
 	}
 	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
 	verify(0)
-	checkHook("blue", ports[0][1])
+	checkHook("daemon", "blue", ports[0][1])
+	const webPID = "systemctl show -p MainPID --value " + testAppName + "@blue.service"
+	pid := strings.TrimSpace(runOnServer(t, webPID))
+	runOnServer(t, `test "$(stat -c %U /proc/`+pid+`)" = `+testAppName+` && grep -qx User=daemon `+unit)
+	app("config", "set", "--deploy-hook-user", "")
+	runOnServer(t, "test ! -e "+unit+" && chown "+testAppName+" "+dir+"/shared/hooks")
+	if got := strings.TrimSpace(runOnServer(t, webPID)); got != pid {
+		t.Fatal("changing the hook user restarted the web process")
+	}
+	if got := app("config", "get", "deploy-hook-user"); strings.TrimSpace(got) != testAppName {
+		t.Fatal(got)
+	}
 	app("deploy", "--caddy-handle-template-path", caddyTemplatePath, testAppTarball)
 	verify(1)
-	checkHook("green", ports[1][1])
+	checkHook(testAppName, "green", ports[1][1])
+	runOnServer(t, "grep -qx User="+testAppName+" "+unit)
 
 	// A failed hook must leave the previous service, route, TLS permission
 	// endpoint, committed state and published link untouched.
@@ -1786,7 +1837,7 @@ touch setup-ready
 	if !strings.Contains(failure, "journalctl -u "+hookBase+"@blue.service") || strings.Contains(out, "Starting "+testAppName+"@blue") {
 		t.Fatalf("unexpected failed deploy: %s %s", out, failure)
 	}
-	checkHook("blue", ports[0][1])
+	checkHook(testAppName, "blue", ports[0][1])
 	verify(1)
 	if got := runOnServer(t, snapshot); got != live {
 		t.Fatalf("hook failure changed live deployment: %q => %q", live, got)
@@ -1816,7 +1867,7 @@ touch setup-ready
 	if got := app("status"); !strings.Contains(got, busy+" is activating") {
 		t.Fatal(got)
 	}
-	for _, args := range [][]string{{"rollback"}, {"config", "set", "--deploy-hook", ""}, {"delete", "--yes"}} {
+	for _, args := range [][]string{{"rollback"}, {"config", "set", "--deploy-hook", ""}, {"config", "set", "--deploy-hook-user", "root"}, {"delete", "--yes"}} {
 		_, blocked := runVernaFail(t, append([]string{"app", "--app", testAppName}, args...)...)
 		if !strings.Contains(blocked, "deploy hook still running") {
 			t.Fatalf("%v: %s", args, blocked)

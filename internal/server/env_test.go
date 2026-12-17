@@ -1,6 +1,10 @@
 package server
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -114,5 +118,39 @@ func TestFormatRuntimeEnvEmptyMap(t *testing.T) {
 	result := FormatRuntimeEnv(18002, map[string]string{})
 	if result != "PORT=18002\n" {
 		t.Errorf("expected PORT=18002\\n, got %q", result)
+	}
+}
+
+func TestReleaseMetadataPermissions(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("remote script uses GNU utilities")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "apps", "demo", "slots", "blue", ".verna")
+	remote := &localStateRemote{}
+	app := &AppState{Group: strconv.Itoa(os.Getgid()), Env: map[string]string{"TOKEN": "private"}}
+	check := func(name, want string, mode os.FileMode) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode {
+			t.Errorf("%s: mode %o, want %o", name, info.Mode().Perm(), mode)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+	}
+	if err := WriteCaddyHandleTemplate(remote, root, "demo", "blue", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	check("caddy-handle-template.json", "[]\n", 0600)
+	for _, port := range []int{18000, 18001} {
+		if err := WriteRuntimeEnv(remote, root, "demo", "blue", port, app); err != nil {
+			t.Fatal(err)
+		}
+		check("env/runtime.env", FormatRuntimeEnv(port, app.Env), 0640)
 	}
 }

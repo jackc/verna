@@ -23,6 +23,7 @@ func newConfigSetCmd() *cobra.Command {
 		releaseRetention   int
 		execArgs           []string
 		deployHook         string
+		deployHookUser     string
 		deployHookArgs     []string
 		memoryMax          string
 		cpuQuota           string
@@ -33,7 +34,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set",
 		Short: "Update application settings",
-		Long:  "Updates app configuration in verna.json. Changes to --domain or --on-demand-tls-ask update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server. --deploy-hook replaces the command and arguments for future deploys without running it or restarting the app.",
+		Long:  "Updates app configuration in verna.json. Changes to --domain or --on-demand-tls-ask update the Caddy route. Changes to --exec-path, --exec-arg, --memory-max, --cpu-quota, or --systemd-dropin-path regenerate the systemd unit configuration and restart the active slot. Setting --setup-script-path runs the script immediately as root on the server. --deploy-hook replaces the command and arguments for future deploys without running it or restarting the app. --deploy-hook-user selects an existing OS account for the hook only.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			appName, err := requireApp()
@@ -120,12 +121,25 @@ func newConfigSetCmd() *cobra.Command {
 			needDropInUpdate := false
 
 			removeHookUnit := false
-			if flags.Changed("deploy-hook") {
+			if flags.Changed("deploy-hook") || flags.Changed("deploy-hook-user") {
+				if !flags.Changed("deploy-hook") {
+					deployHook, deployHookArgs = app.DeployHook, app.DeployHookArgs
+				}
+				if !flags.Changed("deploy-hook-user") && deployHook != "" {
+					deployHookUser = app.DeployHookUser
+				}
+				if deployHook == "" && deployHookUser != "" {
+					return fmt.Errorf("--deploy-hook-user requires a configured deploy hook")
+				}
+				if err := systemd.CheckDeployHookUser(client, deployHookUser); err != nil {
+					return err
+				}
 				other := appName + systemd.DeployHookSuffix
 				if deployHook != "" && state.Apps[other] != nil {
 					return fmt.Errorf("deploy hook unit conflicts with app %q", other)
 				}
-				removeHookUnit = app.DeployHook != "" && (app.DeployHook != deployHook || !slices.Equal(app.DeployHookArgs, deployHookArgs))
+				removeHookUnit = app.DeployHook != "" && (app.DeployHook != deployHook ||
+					app.DeployHookUser != deployHookUser || !slices.Equal(app.DeployHookArgs, deployHookArgs))
 				if app.DeployHook == "" && deployHook == "" && state.Apps[other] == nil {
 					// Retry cleanup if a previous clear committed but lost its SSH session.
 					removeHookUnit, err = systemd.DeployHookInstalled(client, appName)
@@ -139,7 +153,9 @@ func newConfigSetCmd() *cobra.Command {
 					}
 				}
 				app.DeployHook, app.DeployHookArgs = deployHook, deployHookArgs
+				app.DeployHookUser = deployHookUser
 				fmt.Printf("  Deploy hook: %s\n", displayValue(deployHook))
+				fmt.Printf("  Deploy hook user: %s\n", displayValue(app.EffectiveDeployHookUser()))
 			}
 
 			if flags.Changed("on-demand-tls-ask") {
@@ -334,6 +350,7 @@ func newConfigSetCmd() *cobra.Command {
 	cmd.Flags().IntVar(&releaseRetention, "release-retention", 0, "number of releases to retain")
 	cmd.Flags().StringArrayVar(&execArgs, "exec-arg", nil, "argument to append to the executable in ExecStart (repeatable, replaces all existing args)")
 	cmd.Flags().StringVar(&deployHook, "deploy-hook", "", "release-relative executable to run before starting each deployment (empty removes it)")
+	cmd.Flags().StringVar(&deployHookUser, "deploy-hook-user", "", "existing OS account for the deploy hook (empty restores the app user)")
 	cmd.Flags().StringArrayVar(&deployHookArgs, "deploy-hook-arg", nil, "literal argument for --deploy-hook (repeatable, replaces all arguments)")
 	cmd.Flags().StringVar(&memoryMax, "memory-max", "", "systemd MemoryMax= value (e.g. 512M, 80%); empty string removes the limit")
 	cmd.Flags().StringVar(&cpuQuota, "cpu-quota", "", "systemd CPUQuota= value (e.g. 150%); empty string removes the limit")
@@ -366,7 +383,7 @@ func validateDeployHook(path string, args []string) error {
 
 var configFields = []string{
 	"domain", "on-demand-tls-ask", "exec-path", "health-check-path", "health-check-timeout",
-	"release-retention", "exec-arg", "deploy-hook", "deploy-hook-arg", "memory-max", "cpu-quota",
+	"release-retention", "exec-arg", "deploy-hook", "deploy-hook-user", "deploy-hook-arg", "memory-max", "cpu-quota",
 	"systemd-dropin-path", "setup-script-path",
 }
 

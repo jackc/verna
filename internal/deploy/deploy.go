@@ -58,6 +58,9 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 		if err := systemd.ValidateReleaseCommand(app.DeployHook, app.DeployHookArgs); err != nil {
 			return nil, fmt.Errorf("invalid deploy hook: %w", err)
 		}
+		if err := systemd.CheckDeployHookUser(cfg.Client, app.DeployHookUser); err != nil {
+			return nil, err
+		}
 		if err := systemd.CheckDeployHookIdle(cfg.Client, cfg.AppName); err != nil {
 			return nil, err
 		}
@@ -70,7 +73,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 
 	// Steps 2–4: Upload and secure the release before exposing it to the app.
 	fmt.Printf("  Uploading and unpacking artifact to releases/%s...\n", cfg.ReleaseID)
-	cmd := unpackReleaseCommand(releaseDir, "root:"+app.Group)
+	cmd := unpackReleaseCommand(releaseDir, "root:root")
 	if _, err := cfg.Client.RunWithInput(cmd, cfg.TarballReader); err != nil {
 		return nil, fmt.Errorf("unpacking artifact: %w", err)
 	}
@@ -113,7 +116,7 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 
 	// Step 8: Write runtime.env.
 	fmt.Println("  Writing runtime.env...")
-	if err := server.WriteRuntimeEnv(cfg.Client, cfg.RootDir, cfg.AppName, targetSlot, targetPort, app.Env); err != nil {
+	if err := server.WriteRuntimeEnv(cfg.Client, cfg.RootDir, cfg.AppName, targetSlot, targetPort, app); err != nil {
 		return nil, fmt.Errorf("writing runtime.env: %w", err)
 	}
 
@@ -143,7 +146,8 @@ func Deploy(cfg DeployConfig) (*DeployResult, error) {
 	}
 
 	if app.DeployHook != "" {
-		if err := systemd.InstallDeployHook(cfg.Client, unitCfg, app.DeployHook, app.DeployHookArgs); err != nil {
+		hookCfg := systemd.DeployHookConfig(unitCfg, app.DeployHookUser)
+		if err := systemd.InstallDeployHook(cfg.Client, hookCfg, app.DeployHook, app.DeployHookArgs); err != nil {
 			return nil, fmt.Errorf("installing deploy hook: %w", err)
 		}
 	}

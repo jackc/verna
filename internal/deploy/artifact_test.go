@@ -103,7 +103,7 @@ func TestGenerateReleaseID_NonexistentFile(t *testing.T) {
 }
 
 // Exercise the Ubuntu extraction script without requiring root. The server
-// integration test checks the actual root:app ownership and app-user access.
+// integration test checks the actual root:root ownership and app-user access.
 func TestUnpackRelease(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("remote script uses GNU utilities")
@@ -168,8 +168,8 @@ func TestUnpackRelease(t *testing.T) {
 				t.Fatalf("unpack: %v: %s", err, out)
 			}
 			for path, want := range map[string]os.FileMode{
-				".": 0755, "bin": 0750, "bin/app": 0750, "link": 0750,
-				"private": 0640, "public": 0644, "executable": 0755,
+				".": 0755, "bin": 0755, "bin/app": 0755, "link": 0755,
+				"private": 0644, "public": 0644, "executable": 0755,
 			} {
 				info, err := os.Stat(filepath.Join(dest, path))
 				if err != nil {

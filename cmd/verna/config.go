@@ -51,6 +51,7 @@ func newConfigListCmd() *cobra.Command {
 			printSetting("release-retention", fmt.Sprintf("%d", app.ReleaseRetention))
 			printSetting("exec-args", strings.Join(app.ExecArgs, ", "))
 			printSetting("deploy-hook", app.DeployHook)
+			printSetting("deploy-hook-user", app.EffectiveDeployHookUser())
 			printSetting("deploy-hook-args", formatHookArgs(app.DeployHookArgs))
 			printSetting("memory-max", app.MemoryMax)
 			printSetting("cpu-quota", app.CPUQuota)
@@ -116,6 +117,8 @@ func newConfigGetCmd() *cobra.Command {
 				fmt.Println(strings.Join(app.ExecArgs, ", "))
 			case "deploy-hook":
 				fmt.Println(app.DeployHook)
+			case "deploy-hook-user":
+				fmt.Println(app.EffectiveDeployHookUser())
 			case "deploy-hook-args":
 				fmt.Println(formatHookArgs(app.DeployHookArgs))
 			case "memory-max":
@@ -129,7 +132,7 @@ func newConfigGetCmd() *cobra.Command {
 			case "caddy-server":
 				fmt.Println(app.CaddyServer)
 			default:
-				return fmt.Errorf("unknown config key %q (valid keys: domains, on-demand-tls-ask, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, deploy-hook, deploy-hook-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
+				return fmt.Errorf("unknown config key %q (valid keys: domains, on-demand-tls-ask, exec-path, health-check-path, health-check-timeout, release-retention, exec-args, deploy-hook, deploy-hook-user, deploy-hook-args, memory-max, cpu-quota, systemd-dropin, setup-script, caddy-server)", key)
 			}
 
 			return nil

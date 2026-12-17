@@ -3,6 +3,7 @@ package systemd
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strings"
 	"text/template"
 )
@@ -20,7 +21,9 @@ After=network.target
 [Service]
 Type=oneshot
 User={{.User}}
+{{- if .Group}}
 Group={{.Group}}
+{{- end}}
 WorkingDirectory={{.RootDir}}/apps/{{.AppName}}/slots/%i
 EnvironmentFile={{.RootDir}}/apps/{{.AppName}}/slots/%i/.verna/env/runtime.env
 Environment=VERNA_APP={{.AppName}}
@@ -32,6 +35,32 @@ StandardError=journal
 SyslogIdentifier={{.AppName}}-deploy-hook-%i
 
 ` + servicePolicy + "\n"))
+
+var hookUsername = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.-]*$`)
+
+// CheckDeployHookUser runs both at configuration time and before staging a
+// release. Accounts are managed independently of Verna.
+func CheckDeployHookUser(client unitRemote, user string) error {
+	if user == "" {
+		return nil
+	}
+	if !hookUsername.MatchString(user) {
+		return fmt.Errorf("invalid deploy hook user %q", user)
+	}
+	if _, err := client.Run("id -u -- " + user + " >/dev/null"); err != nil {
+		return fmt.Errorf("looking up deploy hook user %q: %w", user, err)
+	}
+	return nil
+}
+
+// Use a copy so the web and timer units keep their configured identity.
+// Without Group=, systemd uses the selected account's primary group.
+func DeployHookConfig(cfg UnitConfig, user string) UnitConfig {
+	if user != "" {
+		cfg.User, cfg.Group = user, ""
+	}
+	return cfg
+}
 
 func hookBase(app string) (string, error) {
 	base := app + DeployHookSuffix
